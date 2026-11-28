@@ -11,6 +11,7 @@ planilhas são ordenadas da data mais antiga para a mais recente, deixando o
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from calendar import monthrange
 from datetime import date, datetime, time, timedelta
 from math import log
 from pathlib import Path
@@ -33,12 +34,12 @@ class ImportadorDados(ABC):
         self.arquivo_bruto = self.pasta / f"{seguro}_bruto.xlsx"
 
     @abstractmethod
-    def buscar_dados(self, inicio: date, fim: date) -> pd.DataFrame:
+    def buscar_dados(self, inicio: Optional[date], fim: date) -> pd.DataFrame:
         """Busca no provedor e retorna Data, Hora, Valor e Ativo."""
 
-    def importar_dados(self, inicio: date, fim: date) -> Path:
+    def importar_dados(self, inicio: Optional[date], fim: date) -> Path:
         """Baixa a série, ordena por data/hora e salva a planilha bruta."""
-        if inicio > fim:
+        if inicio is not None and inicio > fim:
             raise ValueError("A data inicial deve ser anterior ou igual à data final.")
         dados = self.buscar_dados(inicio, fim)
         dados = _normalizar_colunas(dados)
@@ -52,24 +53,55 @@ class ImportadorBancoCentral(ImportadorDados):
 
     URL = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.{serie}/dados"
 
-    def __init__(self, serie: int = 10813, ativo: str = "Dólar", **kwargs) -> None:
+    def __init__(
+        self,
+        serie: int = 10813,
+        ativo: str = "Dólar",
+        inicio_historico: Optional[date] = None,
+        **kwargs,
+    ) -> None:
         super().__init__(ativo, **kwargs)
         self.serie = serie
+        self.inicio_historico = inicio_historico or (
+            date(1984, 11, 28) if serie == 10813 else date(1900, 1, 1)
+        )
 
-    def buscar_dados(self, inicio: date, fim: date) -> pd.DataFrame:
-        # A API do SGS recebe datas no formato dd/mm/aaaa.
-        params = {
-            "formato": "json",
-            "dataInicial": inicio.strftime("%d/%m/%Y"),
-            "dataFinal": fim.strftime("%d/%m/%Y"),
-        }
-        resposta = requests.get(self.URL.format(serie=self.serie), params=params, timeout=30)
-        resposta.raise_for_status()
-        registros = resposta.json()
-        linhas = [
-            {"Data": pd.to_datetime(item["data"], dayfirst=True), "Hora": "", "Valor": item["valor"], "Ativo": self.ativo}
-            for item in registros
-        ]
+    def buscar_dados(self, inicio: Optional[date], fim: date) -> pd.DataFrame:
+        # O SGS limita séries diárias a janelas de até 10 anos e exige
+        # dataInicial. Sem início definido, usamos o início conhecido da série.
+        cursor = inicio or self.inicio_historico
+        linhas = []
+        encontrou_bloco = False
+        while cursor <= fim:
+            aniversario = date(
+                cursor.year + 9,
+                cursor.month,
+                min(cursor.day, monthrange(cursor.year + 9, cursor.month)[1]),
+            )
+            fim_bloco = min(fim, aniversario - timedelta(days=1))
+            params = {
+                "formato": "json",
+                "dataInicial": cursor.strftime("%d/%m/%Y"),
+                "dataFinal": fim_bloco.strftime("%d/%m/%Y"),
+            }
+            resposta = requests.get(self.URL.format(serie=self.serie), params=params, timeout=30)
+            if resposta.status_code == 404:
+                # O SGS pode responder 404 para períodos anteriores à série.
+                cursor = fim_bloco + timedelta(days=1)
+                continue
+            resposta.raise_for_status()
+            encontrou_bloco = True
+            registros = resposta.json()
+            linhas.extend(
+                {"Data": pd.to_datetime(item["data"], dayfirst=True), "Hora": "", "Valor": item["valor"], "Ativo": self.ativo}
+                for item in registros
+            )
+            cursor = fim_bloco + timedelta(days=1)
+        if not encontrou_bloco:
+            raise RuntimeError(
+                f"Não foi possível localizar dados SGS para a série {self.serie} "
+                f"entre {inicio or self.inicio_historico:%d/%m/%Y} e {fim:%d/%m/%Y}."
+            )
         return pd.DataFrame(linhas, columns=["Data", "Hora", "Valor", "Ativo"])
 
 
@@ -86,11 +118,22 @@ class ImportadorAcaoB3(ImportadorDados):
         self.ticker = ticker
         super().__init__(ativo or ticker, **kwargs)
 
-    def buscar_dados(self, inicio: date, fim: date) -> pd.DataFrame:
+    def buscar_dados(self, inicio: Optional[date], fim: date) -> pd.DataFrame:
         # O limite superior da API é exclusivo; somamos um dia para incluir fim.
-        inicio_utc = int(datetime.combine(inicio, time.min, ZoneInfo("UTC")).timestamp())
         fim_utc = int(datetime.combine(fim + timedelta(days=1), time.min, ZoneInfo("UTC")).timestamp())
-        params = {"period1": inicio_utc, "period2": fim_utc, "interval": "1d", "events": "history"}
+        # Sem início informado, envia o início da época Unix para que o Yahoo
+        # retorne todo o histórico disponível, em vez de aplicar a janela padrão.
+        inicio_utc = (
+            int(datetime.combine(inicio, time.min, ZoneInfo("UTC")).timestamp())
+            if inicio is not None
+            else 0
+        )
+        params = {
+            "period1": inicio_utc,
+            "period2": fim_utc,
+            "interval": "1d",
+            "events": "history",
+        }
         headers = {"User-Agent": "Mozilla/5.0 (compatible; DataCollector/1.0)"}
         resposta = requests.get(self.URL.format(ticker=quote(self.ticker)), params=params, headers=headers, timeout=30)
         resposta.raise_for_status()
@@ -183,6 +226,43 @@ def gerar_planilha_volatilidade_diaria(
     return destino
 
 
+def juntar_bases(
+    bases: dict[str, tuple[str | Path, str]],
+    destino: str | Path,
+    pasta_tratados: str | Path = "dados/tratados_auxiliares",
+) -> Path:
+    """Alinha séries por data e salva apenas dias completos em ordem cronológica.
+
+    ``bases`` mapeia o nome final de cada coluna (por exemplo, ``Dolar``,
+    ``Ativo`` e ``Volatividade do ativo``) para ``(planilha, coluna_de_valor)``.
+    Cada planilha passa por ``TratadorDados`` antes da junção; datas sem valor
+    em qualquer série são removidas, resultando em um período comum.
+    """
+    if not bases:
+        raise ValueError("Informe ao menos uma base para juntar.")
+
+    tratador = TratadorDados(pasta_saida=pasta_tratados)
+    series = []
+    for nome_coluna, (planilha, coluna_origem) in bases.items():
+        tratado = tratador.tratar_dados(
+            planilha, coluna_valor=coluna_origem, nome_ativo=nome_coluna
+        )
+        dados = pd.read_excel(tratado, usecols=["Data", "Valor"])
+        dados["Data"] = pd.to_datetime(dados["Data"], errors="coerce").dt.normalize()
+        dados = dados.dropna(subset=["Data", "Valor"]).drop_duplicates("Data", keep="last")
+        dados = dados.rename(columns={"Valor": nome_coluna})
+        series.append(dados)
+
+    resultado = series[0]
+    for serie in series[1:]:
+        resultado = resultado.merge(serie, on="Data", how="inner", sort=False)
+    resultado = resultado.dropna().sort_values("Data", kind="stable").reset_index(drop=True)
+    destino = Path(destino)
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    resultado.to_excel(destino, index=False)
+    return destino
+
+
 class TratadorDados:
     """Lê uma planilha bruta, remove registros inválidos e grava a tratada."""
 
@@ -237,11 +317,28 @@ class TratadorDados:
 
 if __name__ == "__main__":
     # Exemplo: baixe dólar e PETR4 em arquivos separados e trate cada um.
-    data_inicial = date(2020, 1, 1)
-    data_final = date.today()
+    data_inicial = None  # Sem limite inicial: baixar todo o histórico disponível.
+    data_final = date.today() #com a bases, devo fazer um tratamento para que as bases quando juntas, iniciem na mesma data, e todo o resto, deve ser excluido
     importadores = [ImportadorBancoCentral(), ImportadorAcaoB3("PETR4.SA", ativo="Ação Petrobras")]
     tratador = TratadorDados()
+    arquivos_tratados = {}
     for importador in importadores:
         arquivo = importador.importar_dados(data_inicial, data_final)
         arquivo_tratado = tratador.tratar_dados(arquivo)
+        arquivos_tratados[importador.ativo] = arquivo_tratado
         print(f"{importador.ativo}: {arquivo} -> {arquivo_tratado}")
+
+    arquivo_volatilidade = gerar_planilha_volatilidade_diaria(
+        arquivos_tratados["Ação Petrobras"],
+        destino="dados/Petrobras_volatilidade_diaria.xlsx",
+        nome_ativo="Ação Petrobras",
+    )
+    arquivo_completo = juntar_bases(
+        {
+            "Dolar": (arquivos_tratados["Dólar"], "Valor"),
+            "Ativo": (arquivos_tratados["Ação Petrobras"], "Valor"),
+            "Volatividade do ativo": (arquivo_volatilidade, "Volatilidade_Diaria"),
+        },
+        destino="dados/Base_Completa.xlsx",
+    )
+    print(f"Base alinhada: {arquivo_completo}")
