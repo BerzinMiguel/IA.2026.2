@@ -172,6 +172,29 @@ def _normalizar_colunas(dados: pd.DataFrame) -> pd.DataFrame:
     return dados[colunas].sort_values(["Data", "Hora"], kind="stable", na_position="last").reset_index(drop=True)
 
 
+def selecionar_coluna(
+    numero_coluna: int,
+    base: pd.DataFrame | str | Path,
+) -> pd.DataFrame:
+    """Retorna somente a coluna escolhida de uma base.
+
+    ``numero_coluna`` é contado a partir de 1, como no Excel. ``base`` pode
+    ser um DataFrame já carregado ou o caminho de uma planilha Excel.
+    O resultado é um DataFrame de uma coluna, mantendo nome e ordem originais.
+    """
+    if not isinstance(numero_coluna, int) or isinstance(numero_coluna, bool):
+        raise TypeError("O número da coluna deve ser um inteiro.")
+    if isinstance(base, pd.DataFrame):
+        dados = base
+    else:
+        dados = pd.read_excel(Path(base))
+    if numero_coluna < 1 or numero_coluna > len(dados.columns):
+        raise ValueError(
+            f"A coluna deve estar entre 1 e {len(dados.columns)}."
+        )
+    return dados.iloc[:, [numero_coluna - 1]].copy()
+
+
 def gerar_planilha_volatilidade_diaria(
     planilha: str | Path,
     destino: str | Path | None = None,
