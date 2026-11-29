@@ -58,8 +58,9 @@ class Multistep:
         Y = Y[inicio:fim]
 
         # Divisão cronológica
-        trainEnd = trainSize - self.Dimensao
-        validEnd = trainSize + validSize - self.Dimensao
+        trainEnd = trainSize - self.Dimensao - self.Horizonte + 1
+
+        validEnd = trainSize + validSize - self.Dimensao - self.Horizonte + 1
 
         train = X[:trainEnd]
         trainTarget = Y[:trainEnd]
