@@ -186,12 +186,11 @@ def main():
 
         plt.tight_layout()
 
+        plt.margins(x=0)
+
         plt.savefig(
-
             pasta / f"grafico_svr_t{h}.png",
-
             dpi=300
-
         )
 
 
@@ -249,12 +248,11 @@ def main():
 
         plt.tight_layout()
 
+        plt.margins(x=0)
+
         plt.savefig(
-
             pasta / f"persistencia_t{h}.png",
-
             dpi=300
-
         )
 
 
