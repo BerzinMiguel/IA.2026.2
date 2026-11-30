@@ -1,10 +1,14 @@
 # IA 2026.2 — Previsão de fechamento e recomendação de investimento
 
-Protótipo acadêmico que, a cada pregão, prevê **dólar**, **bolsa** (ação) e
-**volatilidade** com três modelos multistep, consolida dólar e volatilidade previstos num
-**SVR** que estima o fechamento futuro da ação, e transforma isso em uma
-recomendação: **aplicar**, **manter** ou **retirar**. Tudo fica gravado para
-comparar previsão com o que realmente aconteceu.
+Protótipo acadêmico que, a cada pregão, prevê o **fechamento da ação** em t+1 e
+t+2 com **dois modelos independentes** — um **Multistep** (mínimos quadrados) e
+um **SVR univariado** (kernel RBF) —, compara o desempenho dos dois no conjunto
+de teste e usa o de menor erro para gerar a recomendação: **aplicar**,
+**aplicar mais**, **manter** ou **retirar**, conforme a posição do usuário.
+
+A **persistência** ("o preço em t+h é o de hoje") entra como critério de aceite:
+um modelo que não a supera não justifica existir, e a tela diz isso quando é o
+caso. Tudo fica gravado para comparar previsão com o que realmente aconteceu.
 
 > Resultado acadêmico. Erro medido não é rentabilidade; nada aqui é recomendação
 > de investimento.
@@ -13,9 +17,9 @@ comparar previsão com o que realmente aconteceu.
 
 ```bash
 pip install -r requirements.txt
-python scripts/importar_dados.py --reais              # planilhas que já vêm no repositório
-IA_MAX_OBS_TREINO=300 python scripts/atualizar.py --backfill 30
-IA_MAX_OBS_TREINO=300 python run.py                   # http://localhost:8000
+python scripts/importar_dados.py --reais   # planilhas que já vêm no repositório
+python scripts/atualizar.py                # roda a IA e grava a execução do dia
+python run.py                              # http://localhost:8000
 ```
 
 O `run.py` serve a API **e** o dashboard na mesma porta: abra
@@ -24,17 +28,26 @@ Para checar só a API: `http://localhost:8000/api/health`.
 
 ### Dados
 
-O repositório já traz as séries tratadas em `dados/`, para um clone novo
-funcionar sem rede: dólar PTAX de venda (série 10813 do Banco Central) e
-fechamento da PETR4, de 02/01/2020 em diante, mais a volatilidade derivada da
-ação. São dados públicos, usados aqui para fim acadêmico.
+O repositório traz `dados/Base_Completa.xlsx`, a base alinhada que os dois
+modelos consomem: data, dólar PTAX de venda (série 10813 do Banco Central),
+fechamento da PETR4 e volatilidade derivada da ação, de 04/01/2000 em diante.
+Só entram dias presentes nas três séries. São dados públicos, usados aqui para
+fim acadêmico.
+
+A base é versionada de propósito: ela define os cortes de treino, validação e
+teste, e o `modelo_svr_univariado.joblib` foi validado sobre essa janela. Se
+cada um regerar a sua, os números deixam de ser comparáveis.
 
 Para atualizar com pregões novos:
 
 ```bash
-python scripts/baixar_dados.py          # baixa, trata e regrava dados/
+python ia/Tratamento_Dados.py        # baixa, trata e regrava dados/Base_Completa.xlsx
 python scripts/importar_dados.py --reais
 ```
+
+Ou, pelo próprio painel, o botão **Atualizar**, que faz o caminho completo:
+baixa as cotações, regera a base, retreina o SVR com os hiperparâmetros já
+selecionados e roda a IA.
 
 Com planilhas suas (CSV ou XLSX, formato BR ou ISO):
 
@@ -47,17 +60,39 @@ Sem dados nenhum, `--exemplo` gera uma série sintética. Ela serve para mexer n
 front, não para avaliar o modelo: é um passeio aleatório, e o nível dos preços
 pode ficar longe da realidade.
 
-Testes: `pytest -q` (backend, IA e integração; o do adaptador treina o modelo
-de verdade em séries curtas).
+Testes: `pytest -q` (backend, IA, comparação entre os modelos, decisão e
+retreino; o do adaptador treina o Multistep de verdade em séries curtas).
 
 ## Fluxo diário
 
 Depois do fechamento (ex.: cron `30 18 * * 1-5`):
 
 ```bash
-python scripts/importar_dados.py --dolar ... --bolsa ...   # dados novos
-python scripts/atualizar.py                                 # IA + gravação
+python ia/Tratamento_Dados.py          # cotações novas -> dados/Base_Completa.xlsx
+python scripts/importar_dados.py --reais
+python scripts/atualizar.py            # IA + gravação
 ```
+
+## Os dois modelos
+
+| | entrada | alvo |
+|---|---|---|
+| **Multistep** (`ia/multistep.py`) | 12 fechamentos anteriores | fechamento em t+1 e t+2 |
+| **SVR univariado** (`ia/svr/svr_univariado.py`) | 12 fechamentos anteriores | fechamento em t+1 e t+2 |
+
+São independentes: o SVR **não** consome a saída do Multistep.
+`ia/comparacao.py` alinha os dois por `(origem, data-alvo, horizonte)`, calcula
+MAE, RMSE e MSE na escala do preço e escolhe o de menor MAE para decidir.
+
+A decisão (`ia/decisao.py`) cruza o sinal do modelo com a posição informada:
+
+| | alta | sem sinal | baixa |
+|---|---|---|---|
+| **sem posição** | APLICAR | MANTER | MANTER |
+| **com posição** | APLICAR MAIS | MANTER | RETIRAR |
+
+`sem sinal` é quando a variação prevista não supera o erro típico do modelo —
+ou seja, está dentro do ruído. Nunca sai `RETIRAR` para quem não tem posição.
 
 1. **Dados**: séries atualizadas entram na tabela `cotacoes`.
 2. **Multistep**: os três indicadores são previstos para os próximos passos.

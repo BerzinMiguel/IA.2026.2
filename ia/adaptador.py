@@ -90,11 +90,7 @@ def _carregar_svr(caminho: str):
 
 def _comparar(opcoes: dict, limite: pd.Timestamp) -> dict:
     """Roda os dois modelos até `limite` e devolve métricas e vencedor."""
-    base = comparacao.carregar_base(opcoes["base"])
-    base = base[base["Data"] <= limite].reset_index(drop=True)
-    if base.empty:
-        raise ValueError(f"sem dados na base até {limite.date()}")
-
+    base = _base_ate(opcoes, limite)
     multistep = comparacao.previsoes_multistep(
         base, opcoes["dimensao"], opcoes["horizonte"]
     )
@@ -102,10 +98,22 @@ def _comparar(opcoes: dict, limite: pd.Timestamp) -> dict:
     svr = svr[svr["data_alvo"] <= limite]
     alinhado = comparacao.alinhar(multistep, svr)
     return {
-        "base": base,
         "alinhado": alinhado,
         "comparacao": comparacao.comparar(alinhado),
     }
+
+
+def _base_ate(opcoes: dict, limite: pd.Timestamp) -> pd.DataFrame:
+    """Base cortada na data de referência; nunca vem do cache.
+
+    Reaproveitar a base junto com a comparação congelava a janela de previsão:
+    o backfill gravava a mesma data-alvo e o mesmo valor para todos os dias.
+    """
+    base = comparacao.carregar_base(opcoes["base"])
+    base = base[base["Data"] <= limite].reset_index(drop=True)
+    if base.empty:
+        raise ValueError(f"sem dados na base até {limite.date()}")
+    return base
 
 
 def _obter(opcoes: dict, limite: pd.Timestamp) -> dict:
@@ -133,8 +141,8 @@ def gerar_recomendacao(historico: dict[str, pd.Series], data_referencia: str) ->
         raise ValueError(f"IA_HORIZONTE_DECISAO deve estar entre 1 e {horizonte}")
 
     with _TRAVA:
-        dados = _obter(opcoes, limite)
-        base, resultado = dados["base"], dados["comparacao"]
+        resultado = _obter(opcoes, limite)["comparacao"]
+        base = _base_ate(opcoes, limite)
         if decisao not in resultado:
             raise ValueError(f"sem comparação para o horizonte {decisao}")
 

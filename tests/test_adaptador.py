@@ -167,3 +167,23 @@ def test_recomendacao_segue_o_limiar(ambiente, monkeypatch):
     saida = adaptador.gerar_recomendacao({}, referencia(ambiente))
     assert saida["recomendacao"] == "manter"
     assert saida["entradas"]["sinal"] == "sem_sinal"
+
+
+def test_cache_nao_congela_a_janela_de_previsao(ambiente, tmp_path):
+    """Duas datas seguidas têm de gerar alvos e preços diferentes.
+
+    O cache guarda a comparação (treino caro), mas a base da previsão é relida
+    a cada chamada. Reaproveitá-la fazia o backfill gravar a mesma data-alvo e
+    o mesmo valor para todos os dias.
+    """
+    previsoes_svr_falsas(ambiente).to_csv(tmp_path / "previsoes_svr.csv", index=False)
+    adaptador.limpar_cache()
+
+    primeira = adaptador.gerar_recomendacao({}, referencia(ambiente, -2))
+    segunda = adaptador.gerar_recomendacao({}, referencia(ambiente, -1))
+
+    assert primeira["previsao_final"]["data"] != segunda["previsao_final"]["data"]
+    assert (primeira["entradas"]["bolsa_atual"]
+            != segunda["entradas"]["bolsa_atual"])
+    assert (primeira["entradas"]["observacoes_base"] + 1
+            == segunda["entradas"]["observacoes_base"])
