@@ -490,10 +490,66 @@ class SVRUnivariado:
         }
 
 
+    def retreinar(self, base):
+        """Atualiza os dois modelos com todo o historico conhecido.
+
+        Uso operacional; nao utilizar para avaliar o teste historico.
+        """
+        if self.dimension != 12 or self.horizonte != 2:
+            raise ValueError("Configuracao esperada: janela 12 e horizonte 2.")
+
+        base = base.copy()
+        base["Data"] = pd.to_datetime(base["Data"])
+        base = base.sort_values("Data").reset_index(drop=True)
+        if base["Data"].isna().any() or base["Data"].duplicated().any():
+            raise ValueError("Datas invalidas ou duplicadas.")
+        dataset = base["Ativo"].values.astype(float)
+        if not np.isfinite(dataset).all():
+            raise ValueError("Existem valores invalidos na base.")
+        if len(dataset) < self.dimension + self.horizonte + 1:
+            raise ValueError("Historico insuficiente.")
+
+        parametros = {
+            1: {"C": 100.0, "gamma": 0.01, "epsilon": 0.01},
+            2: {"C": 10.0, "gamma": 0.01, "epsilon": 0.01}
+        }
+        minData = float(np.min(dataset))
+        maxData = float(np.max(dataset))
+        if maxData == minData:
+            raise ValueError("O intervalo de normalizacao e zero.")
+        datasetSeries = pd.Series((dataset - minData) / (maxData - minData))
+        novos_modelos = {}
+
+        for h in (1, 2):
+            datasetShifted = pd.concat(
+                [datasetSeries.shift(i) for i in range(self.dimension + h)],
+                axis=1
+            )
+            inicio = self.dimension + h - 1
+            X = datasetShifted.iloc[inicio:, h:h + self.dimension].values
+            Y = datasetShifted.iloc[inicio:, 0].values
+            modelo = SVR(kernel="rbf", **parametros[h])
+            print(f"Retreinando SVR t+{h}...")
+            modelo.fit(X, Y)
+            novos_modelos[h] = modelo
+            print(f"SVR t+{h} atualizado!")
+
+        self.modelos = novos_modelos
+        self.minData = minData
+        self.maxData = maxData
+        self.metricas = {}
+        self.avaliacoes = {}
+        self.historico_parametros = {}
+        self.treinado = True
+        return self
+
+
     # ==========================================
     # 16. PREVISAO FUTURA
     # ==========================================
 
+    
+    
     def prever(self, historico):
 
         if not self.treinado:
