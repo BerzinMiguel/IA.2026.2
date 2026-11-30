@@ -111,9 +111,15 @@ def previsao_atual():
     return jsonify({
         "data_atualizacao": e["data_referencia"],
         "data_alvo": e["data_alvo_final"],
-        "indicadores": {
-            ind: {"atual": atuais.get(ind), "previsto": previstos.get(ind)}
-            for ind in INDICADORES
+        # Os modelos novos sao independentes e preveem so o fechamento, entao
+        # a tela compara real x multistep x SVR em vez dos tres indicadores.
+        "modelos": {
+            "real": atuais.get("bolsa"),
+            "multistep": previstos.get("multistep"),
+            "svr": previstos.get("svr"),
+            "decisor": entradas.get("modelo_decisor"),
+            "sinal": entradas.get("sinal"),
+            "bate_persistencia": entradas.get("bate_persistencia"),
         },
         "fechamento_previsto": e["previsao_final"],
         "recomendacao": e["recomendacao"].upper(),
@@ -311,12 +317,16 @@ def visao_geral():
     if e is None:
         return jsonify(erro="nenhuma previsão gerada ainda; chame POST /api/atualizar"), 404
 
-    previsoes = {ind: [] for ind in INDICADORES}
+    # A coluna `indicador` guarda os nomes das series previstas; com os modelos
+    # independentes sao "multistep" e "svr", nao mais os tres indicadores.
+    previsoes = {}
     for p in db.execute(
         "SELECT indicador, data_alvo, valor_previsto FROM previsoes WHERE execucao_id=? "
         "ORDER BY data_alvo", (e["id"],)
     ):
-        previsoes[p["indicador"]].append({"data": p["data_alvo"], "valor": p["valor_previsto"]})
+        previsoes.setdefault(p["indicador"], []).append(
+            {"data": p["data_alvo"], "valor": p["valor_previsto"]}
+        )
 
     atuais = {
         r["indicador"]: r["valor"]

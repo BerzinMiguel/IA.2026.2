@@ -1,10 +1,14 @@
 # IA 2026.2 — Previsão de fechamento e recomendação de investimento
 
-Protótipo acadêmico que, a cada pregão, prevê **dólar**, **bolsa** (ação) e
-**volatilidade** com três modelos multistep, consolida dólar e volatilidade previstos num
-**SVR** que estima o fechamento futuro da ação, e transforma isso em uma
-recomendação: **aplicar**, **manter** ou **retirar**. Tudo fica gravado para
-comparar previsão com o que realmente aconteceu.
+Protótipo acadêmico que, a cada pregão, prevê o **fechamento da ação** em t+1 e
+t+2 com **dois modelos independentes** — um **Multistep** (mínimos quadrados) e
+um **SVR univariado** (kernel RBF) —, compara o desempenho dos dois no conjunto
+de teste e usa o de menor erro para gerar a recomendação: **aplicar**,
+**aplicar mais**, **manter** ou **retirar**, conforme a posição do usuário.
+
+A **persistência** ("o preço em t+h é o de hoje") entra como critério de aceite:
+um modelo que não a supera não justifica existir, e a tela diz isso quando é o
+caso. Tudo fica gravado para comparar previsão com o que realmente aconteceu.
 
 > Resultado acadêmico. Erro medido não é rentabilidade; nada aqui é recomendação
 > de investimento.
@@ -13,9 +17,9 @@ comparar previsão com o que realmente aconteceu.
 
 ```bash
 pip install -r requirements.txt
-python scripts/importar_dados.py --reais              # planilhas que já vêm no repositório
-IA_MAX_OBS_TREINO=300 python scripts/atualizar.py --backfill 30
-IA_MAX_OBS_TREINO=300 python run.py                   # http://localhost:8000
+python scripts/importar_dados.py --reais   # planilhas que já vêm no repositório
+python scripts/atualizar.py                # roda a IA e grava a execução do dia
+python run.py                              # http://localhost:8000
 ```
 
 O `run.py` serve a API **e** o dashboard na mesma porta: abra
@@ -24,17 +28,26 @@ Para checar só a API: `http://localhost:8000/api/health`.
 
 ### Dados
 
-O repositório já traz as séries tratadas em `dados/`, para um clone novo
-funcionar sem rede: dólar PTAX de venda (série 10813 do Banco Central) e
-fechamento da PETR4, de 02/01/2020 em diante, mais a volatilidade derivada da
-ação. São dados públicos, usados aqui para fim acadêmico.
+O repositório traz `dados/Base_Completa.xlsx`, a base alinhada que os dois
+modelos consomem: data, dólar PTAX de venda (série 10813 do Banco Central),
+fechamento da PETR4 e volatilidade derivada da ação, de 04/01/2000 em diante.
+Só entram dias presentes nas três séries. São dados públicos, usados aqui para
+fim acadêmico.
+
+A base é versionada de propósito: ela define os cortes de treino, validação e
+teste, e o `modelo_svr_univariado.joblib` foi validado sobre essa janela. Se
+cada um regerar a sua, os números deixam de ser comparáveis.
 
 Para atualizar com pregões novos:
 
 ```bash
-python scripts/baixar_dados.py          # baixa, trata e regrava dados/
+python ia/Tratamento_Dados.py        # baixa, trata e regrava dados/Base_Completa.xlsx
 python scripts/importar_dados.py --reais
 ```
+
+Ou, pelo próprio painel, o botão **Atualizar**, que faz o caminho completo:
+baixa as cotações, regera a base, retreina o SVR com os hiperparâmetros já
+selecionados e roda a IA.
 
 Com planilhas suas (CSV ou XLSX, formato BR ou ISO):
 
@@ -47,17 +60,39 @@ Sem dados nenhum, `--exemplo` gera uma série sintética. Ela serve para mexer n
 front, não para avaliar o modelo: é um passeio aleatório, e o nível dos preços
 pode ficar longe da realidade.
 
-Testes: `pytest -q` (backend, IA e integração; o do adaptador treina o modelo
-de verdade em séries curtas).
+Testes: `pytest -q` (backend, IA, comparação entre os modelos, decisão e
+retreino; o do adaptador treina o Multistep de verdade em séries curtas).
 
 ## Fluxo diário
 
 Depois do fechamento (ex.: cron `30 18 * * 1-5`):
 
 ```bash
-python scripts/importar_dados.py --dolar ... --bolsa ...   # dados novos
-python scripts/atualizar.py                                 # IA + gravação
+python ia/Tratamento_Dados.py          # cotações novas -> dados/Base_Completa.xlsx
+python scripts/importar_dados.py --reais
+python scripts/atualizar.py            # IA + gravação
 ```
+
+## Os dois modelos
+
+| | entrada | alvo |
+|---|---|---|
+| **Multistep** (`ia/multistep.py`) | 12 fechamentos anteriores | fechamento em t+1 e t+2 |
+| **SVR univariado** (`ia/svr/svr_univariado.py`) | 12 fechamentos anteriores | fechamento em t+1 e t+2 |
+
+São independentes: o SVR **não** consome a saída do Multistep.
+`ia/comparacao.py` alinha os dois por `(origem, data-alvo, horizonte)`, calcula
+MAE, RMSE e MSE na escala do preço e escolhe o de menor MAE para decidir.
+
+A decisão (`ia/decisao.py`) cruza o sinal do modelo com a posição informada:
+
+| | alta | sem sinal | baixa |
+|---|---|---|---|
+| **sem posição** | APLICAR | MANTER | MANTER |
+| **com posição** | APLICAR MAIS | MANTER | RETIRAR |
+
+`sem sinal` é quando a variação prevista não supera o erro típico do modelo —
+ou seja, está dentro do ruído. Nunca sai `RETIRAR` para quem não tem posição.
 
 1. **Dados**: séries atualizadas entram na tabela `cotacoes`.
 2. **Multistep**: os três indicadores são previstos para os próximos passos.
@@ -81,18 +116,19 @@ backend/            API Flask + histórico local (SQLite)
   services/metricas.py previsto x real, MAE/RMSE/MAPE, acerto de direção
   db.py               schema (cotacoes, execucoes, previsoes)
 ia/                 inteligência
-  tratamento.py       coleta e tratamento das séries, volatilidade diária
-  bases.py            divisão temporal e normalização Min-Max
+  Tratamento_Dados.py coleta, tratamento, volatilidade e junção das séries
   multistep.py        previsão multistep por mínimos quadrados
-  svr/                SVR, regra de decisão e pipeline integrado multistep -> SVR
+  svr/                SVR univariado: treino, retreino e previsão
+  comparacao.py       alinha os dois modelos e compara com a persistência
+  decisao.py          classificação com a posição do usuário
   adaptador.py        ponte: gerar_recomendacao() no contrato do backend
   exemplo.py          esqueleto mínimo do contrato, para consulta
 front/              dashboard (HTML/CSS/JS sem framework), servido pelo backend
-scripts/            importar_dados.py, atualizar.py, treinar_svr.py
-tests/              pytest (backend, IA e integração)
+scripts/            importar_dados.py, atualizar.py, demonstrar.py
+tests/              pytest (backend, IA, comparação, decisão e retreino)
 docs/               contrato da API e documentação de cada parte
-dados/              planilhas tratadas e banco local (ignorado pelo Git)
-resultados/         métricas, avaliação e pipeline.joblib (ignorado pelo Git)
+dados/              Base_Completa.xlsx (versionada) e banco local (ignorado)
+resultados_svr_univariado/  modelo treinado, métricas e avaliação do SVR
 ```
 
 As duas últimas pastas são criadas na primeira execução; nada de dado entra no
@@ -107,26 +143,28 @@ repositório.
 | `IA_MODULE`  | `ia.adaptador:gerar_recomendacao`   | função chamada no modo real              |
 | `PORT`       | `8000`                              | porta da API e do front                  |
 
-Ajustes do modelo (`IA_DIMENSAO`, `IA_HORIZONTE`, `IA_LIMIAR`, `IA_ARTEFATO`,
-`IA_MAX_OBS_TREINO`, `IA_HORIZONTE_DECISAO`) estão documentados no topo de
-`ia/adaptador.py`.
+Ajustes do modelo (`IA_DIMENSAO`, `IA_HORIZONTE`, `IA_LIMIAR`,
+`IA_HORIZONTE_DECISAO`, `IA_BASE`, `IA_MODELO_SVR`, `IA_PREVISOES_SVR`) estão
+documentados no topo de `ia/adaptador.py`.
 
 O modo `mock` existe para mexer no front sem esperar treino; ele segue o mesmo
 contrato e o mesmo limiar de 2%, mas **não tem valor preditivo**.
 
 ### Treino
 
-Por padrão o processo treina o SVR com o histórico disponível até a data de
-referência e reaproveita esse modelo enquanto avança no tempo (nunca ao voltar).
-Para congelar um modelo e não treinar a cada execução:
+O SVR vem pré-treinado em
+`resultados_svr_univariado/modelo_svr_univariado.joblib`, com os
+hiperparâmetros escolhidos por busca em grade. A atualização diária chama
+`retreinar()`, que refaz apenas dois treinamentos com esses parâmetros fixos —
+necessário porque a faixa Min–Max do artefato envelhece e o SVR com kernel RBF
+não extrapola além dela.
 
-```bash
-python scripts/treinar_svr.py --dolar ... --bolsa ... --volatilidade ... --saida resultados
-IA_ARTEFATO=resultados/pipeline.joblib python scripts/atualizar.py
-```
+O Multistep é resolvido por mínimos quadrados a cada execução, o que leva
+segundos, e o resultado fica em cache no processo.
 
-O backend recusa um artefato treinado com dados posteriores à data pedida, porque
-isso vazaria o futuro na avaliação.
+A comparação entre os modelos usa `previsoes_svr.csv`, gerado pela avaliação
+original, nunca o artefato retreinado — o retreino vê a série inteira e serviria
+para medir desempenho histórico com vazamento.
 
 ## API
 
@@ -149,9 +187,9 @@ Rotas detalhadas para diagnóstico: `/api/visao-geral`, `/api/desempenho`,
 
 | Parte | Responsável | Onde está |
 |-------|-------------|-----------|
-| Dados, volatilidade e multistep | Ryan | `ia/tratamento.py`, `ia/bases.py`, `ia/multistep.py` |
-| SVR, decisão e pipeline integrado | Lays | `ia/svr/` |
-| Backend, histórico e integração | Miguel | `backend/`, `ia/adaptador.py`, `scripts/` |
+| Dados, volatilidade e multistep | Ryan | `ia/Tratamento_Dados.py`, `ia/multistep.py` |
+| SVR univariado e retreino | Lays | `ia/svr/` |
+| Backend, comparação, decisão e integração | Miguel | `backend/`, `ia/adaptador.py`, `ia/comparacao.py`, `ia/decisao.py`, `scripts/` |
 | Front-end e visualização | Isabella | `front/` |
 
 ## Tempo de execução
@@ -160,16 +198,14 @@ Medido nesta máquina, com a série de exemplo (1.792 pregões):
 
 | Operação | Tempo |
 |----------|-------|
-| `atualizar.py --backfill 30` com `IA_MAX_OBS_TREINO=300` | ~9 s |
-| `atualizar.py --backfill 30` treinando com a série toda | ~3 min 40 s |
-| Execuções seguintes no mesmo processo | segundos (modelo em cache) |
-| `pytest -q` (inclui treino em séries curtas) | ~30 s |
+| `POST /api/atualizar` (sem baixar cotações) | ~2,5 s |
+| Botão **Atualizar** (baixa, regera a base, retreina o SVR e roda a IA) | ~45 s |
+| Execuções seguintes no mesmo processo | segundos (comparação em cache) |
+| `pytest -q` | ~20 s |
 
-Quase todo o tempo é o treino do SVR, que percorre todas as origens da série.
-Na prática, o primeiro clique em "Atualizar" no dashboard treina o modelo e só
-responde no fim. Para evitar isso, rode `scripts/atualizar.py` antes, congele um
-modelo com `IA_ARTEFATO`, ou limite o treino com `IA_MAX_OBS_TREINO=300`, que
-usa só as 300 observações mais recentes e responde em poucos segundos.
+O SVR vem pré-treinado, então o custo de uma execução comum é só o Multistep,
+resolvido por mínimos quadrados. O botão **Atualizar** é mais lento porque fala
+com o Banco Central e o Yahoo, regera a base inteira e retreina os dois SVR.
 
 ## Limite conhecido do modelo
 
@@ -193,7 +229,8 @@ o tamanho do erro.
 ## Decisões de integração
 
 - **Volatilidade**: é sempre `|ln(Pt/Pt-1)| * 100` (definição de
-  `ia/tratamento.py`). O backend calcula igual quando a planilha não é fornecida.
+  `ia/Tratamento_Dados.py`). O backend calcula igual quando a planilha não é
+  fornecida.
 - **Datas-alvo**: o adaptador usa os próximos dias úteis; feriados da B3 não são
   considerados. Previsão que cai em feriado fica sem fechamento real e é
   ignorada nas métricas, em vez de comparada com o dia errado.

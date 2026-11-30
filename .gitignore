@@ -8,3 +8,6 @@ resultados/
 dados/*
 !dados/*_tratado.xlsx
 !dados/volatilidade.xlsx
+
+# Artefatos de treino gerados localmente
+resultados_multistep/

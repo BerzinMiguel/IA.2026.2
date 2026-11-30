@@ -338,12 +338,21 @@ class TratadorDados:
         return destino
 
 
+# Ancorado no arquivo, nao no diretorio de execucao: rodando de dentro de ia/
+# o caminho relativo "dados/" cairia em ia/dados/, onde multistep.py e
+# executar_svr_univariado.py nao procuram (ambos usam <raiz>/dados/).
+PASTA_DADOS = Path(__file__).resolve().parent.parent / "dados"
+
+
 if __name__ == "__main__":
     # Exemplo: baixe dólar e PETR4 em arquivos separados e trate cada um.
     data_inicial = None  # Sem limite inicial: baixar todo o histórico disponível.
     data_final = date.today() #com a bases, devo fazer um tratamento para que as bases quando juntas, iniciem na mesma data, e todo o resto, deve ser excluido
-    importadores = [ImportadorBancoCentral(), ImportadorAcaoB3("PETR4.SA", ativo="Ação Petrobras")]
-    tratador = TratadorDados()
+    importadores = [
+        ImportadorBancoCentral(pasta=PASTA_DADOS),
+        ImportadorAcaoB3("PETR4.SA", ativo="Ação Petrobras", pasta=PASTA_DADOS),
+    ]
+    tratador = TratadorDados(pasta_saida=PASTA_DADOS)
     arquivos_tratados = {}
     for importador in importadores:
         arquivo = importador.importar_dados(data_inicial, data_final)
@@ -353,7 +362,7 @@ if __name__ == "__main__":
 
     arquivo_volatilidade = gerar_planilha_volatilidade_diaria(
         arquivos_tratados["Ação Petrobras"],
-        destino="dados/Petrobras_volatilidade_diaria.xlsx",
+        destino=PASTA_DADOS / "Petrobras_volatilidade_diaria.xlsx",
         nome_ativo="Ação Petrobras",
     )
     arquivo_completo = juntar_bases(
@@ -362,6 +371,7 @@ if __name__ == "__main__":
             "Ativo": (arquivos_tratados["Ação Petrobras"], "Valor"),
             "Volatividade do ativo": (arquivo_volatilidade, "Volatilidade_Diaria"),
         },
-        destino="dados/Base_Completa.xlsx",
+        destino=PASTA_DADOS / "Base_Completa.xlsx",
+        pasta_tratados=PASTA_DADOS / "tratados_auxiliares",
     )
     print(f"Base alinhada: {arquivo_completo}")

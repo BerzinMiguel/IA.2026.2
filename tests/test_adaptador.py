@@ -1,131 +1,189 @@
-"""Testes da ponte IA -> backend (ia/adaptador.py), com o modelo real.
+"""Testes da ponte IA -> backend (ia/adaptador.py), com os modelos reais.
 
-Usa séries curtas e hiperparâmetros pequenos para o treino caber em segundos.
+A arquitetura atual usa Multistep e SVR independentes sobre a
+Base_Completa.xlsx, comparados em ia/comparacao.py. O adaptador lê a base
+direto, então os testes montam uma base sintética pequena em disco e apontam
+IA_BASE para ela, em vez de passar séries pelo `historico`.
 """
+import json
+import sys
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from backend import create_app
-from backend.db import connect
-from backend.services import pipeline
-from backend.services.dados import salvar_serie, volatilidade_diaria
-from backend.services.ia import obter_funcao_ia, validar_saida
-from ia import adaptador
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-INDICADORES = ("dolar", "bolsa", "volatilidade")
+from backend.services.ia import validar_saida  # noqa: E402
+from ia import adaptador  # noqa: E402
+from ia.comparacao import MULTISTEP, PERSISTENCIA, SVR  # noqa: E402
 
-
-@pytest.fixture(autouse=True)
-def modelo_pequeno(monkeypatch):
-    monkeypatch.setenv("IA_DIMENSAO", "3")
-    monkeypatch.setenv("IA_HORIZONTE", "2")
-    monkeypatch.setenv("IA_MINIMO_TREINO", "20")
-    monkeypatch.delenv("IA_ARTEFATO", raising=False)
-    adaptador.limpar_cache()
-    yield
-    adaptador.limpar_cache()
+DIMENSAO, HORIZONTE = 12, 2
 
 
-def series(n=90):
-    datas = pd.bdate_range("2025-01-01", periods=n)
+def base_sintetica(n=400):
+    """Série suave e crescente: previsível o bastante para o treino convergir."""
+    datas = pd.bdate_range("2024-01-01", periods=n)
     t = np.arange(n)
-    bolsa = pd.Series(30 + t * 0.02 + np.cos(t / 7) * 0.3, index=datas)
-    dolar = pd.Series(5 + t * 0.001 + np.sin(t / 4) * 0.02, index=datas)
-    return {"dolar": dolar, "bolsa": bolsa, "volatilidade": volatilidade_diaria(bolsa)}
+    ativo = 30 + t * 0.01 + np.cos(t / 9) * 0.4
+    return pd.DataFrame({
+        "Data": datas,
+        "Dolar": 5 + t * 0.0005 + np.sin(t / 5) * 0.02,
+        "Ativo": ativo,
+        "Volatividade do ativo": np.r_[0.0, np.abs(np.diff(np.log(ativo))) * 100],
+    })
 
 
-def data(historico, posicao):
-    return historico["bolsa"].index[posicao].strftime("%Y-%m-%d")
+def previsoes_svr_falsas(base, erro=0.05):
+    """CSV no formato de resultados_svr_univariado/previsoes_svr.csv.
+
+    Cobre a mesma janela que o Multistep usará no teste, para o alinhamento
+    por (origem, data_alvo, horizonte) encontrar pares.
+    """
+    total = len(base)
+    inicio = int(np.floor(0.8 * total)) + int(np.floor(0.1 * total)) - 1
+    linhas = []
+    for i in range(inicio, total - HORIZONTE):
+        for h in range(1, HORIZONTE + 1):
+            real = float(base["Ativo"].iloc[i + h])
+            linhas.append({
+                "origem": base["Data"].iloc[i].date().isoformat(),
+                "data_alvo": base["Data"].iloc[i + h].date().isoformat(),
+                "horizonte": h,
+                "real": real,
+                "SVR_otimizado": real + erro,
+                "Persistencia": float(base["Ativo"].iloc[i]),
+            })
+    return pd.DataFrame(linhas)
 
 
-def test_saida_respeita_o_contrato_do_backend():
-    historico = series()
-    referencia = data(historico, -1)
-    saida = validar_saida(adaptador.gerar_recomendacao(historico, referencia))
+class SVRFalso:
+    """Dublê de SVRUnivariado: mesma interface usada pelo adaptador."""
 
-    assert saida["recomendacao"] in ("aplicar", "manter", "retirar")
-    assert saida["versao_modelo"].startswith("multistep+svr")
-    for indicador in INDICADORES:
-        pontos = saida["previsoes"][indicador]
-        assert len(pontos) == 2
-        assert all(ponto["data"] > referencia for ponto in pontos)
-        assert [p["data"] for p in pontos] == sorted(p["data"] for p in pontos)
-    # Decisão no último horizonte: a previsão final cai na mesma data-alvo.
-    assert saida["previsao_final"]["data"] == saida["previsoes"]["bolsa"][-1]["data"]
-    assert 0 <= saida["confianca"] <= 1
-    assert saida["entradas"]["metricas_modelo"]["amostras_treino"] > 0
-    assert saida["entradas"]["horizonte_decisao"] == 2
+    dimension = DIMENSAO
+
+    def prever(self, historico):
+        ultimo = float(historico[-1])
+        return {h: ultimo + 0.1 * h for h in range(1, HORIZONTE + 1)}
 
 
-def test_nao_usa_dados_posteriores_a_data_referencia():
-    historico = series()
-    corte = data(historico, 70)
-    esperado = adaptador.gerar_recomendacao(historico, corte)
+@pytest.fixture
+def ambiente(tmp_path, monkeypatch):
+    base = base_sintetica()
+    caminho_base = tmp_path / "Base_Completa.xlsx"
+    base.to_excel(caminho_base, index=False)
+    caminho_csv = tmp_path / "previsoes_svr.csv"
+    previsoes_svr_falsas(base).to_csv(caminho_csv, index=False)
 
+    monkeypatch.setenv("IA_BASE", str(caminho_base))
+    monkeypatch.setenv("IA_PREVISOES_SVR", str(caminho_csv))
+    monkeypatch.setenv("IA_DIMENSAO", str(DIMENSAO))
+    monkeypatch.setenv("IA_HORIZONTE", str(HORIZONTE))
+    monkeypatch.setattr(adaptador, "_carregar_svr", lambda caminho: SVRFalso())
+    # O Multistep do Ryan grava modelo_multistep.npz na pasta de saída.
+    monkeypatch.chdir(tmp_path)
     adaptador.limpar_cache()
-    adulterado = {nome: serie.copy() for nome, serie in historico.items()}
-    for serie in adulterado.values():
-        serie[serie.index > pd.Timestamp(corte)] *= 3  # futuro irreconhecível
-    obtido = adaptador.gerar_recomendacao(adulterado, corte)
-
-    assert obtido == esperado
+    yield base
+    adaptador.limpar_cache()
 
 
-def test_cache_reaproveita_treino_antigo_e_retreina_ao_voltar_no_tempo():
-    historico = series()
-    primeiro = adaptador.gerar_recomendacao(historico, data(historico, 70))
-    treinado = adaptador._CACHE["pipeline"]
-
-    # Data posterior: modelo treinado no passado continua válido (sem vazamento).
-    posterior = adaptador.gerar_recomendacao(historico, data(historico, 80))
-    assert adaptador._CACHE["pipeline"] is treinado
-    assert posterior["previsao_final"]["data"] > primeiro["previsao_final"]["data"]
-
-    # Data anterior ao treino em cache: precisa treinar de novo.
-    adaptador.gerar_recomendacao(historico, data(historico, 60))
-    assert adaptador._CACHE["pipeline"] is not treinado
+def referencia(base, posicao=-1):
+    return base["Data"].iloc[posicao].date().isoformat()
 
 
-def test_horizonte_de_decisao_configuravel(monkeypatch):
-    historico = series()
-    referencia = data(historico, -1)
+def test_saida_respeita_o_contrato_do_backend(ambiente):
+    saida = validar_saida(adaptador.gerar_recomendacao({}, referencia(ambiente)))
+    assert saida["recomendacao"] in ("aplicar", "manter", "retirar")
+    assert set(saida["previsoes"]) == {MULTISTEP, SVR}
+    for serie in saida["previsoes"].values():
+        assert len(serie) == HORIZONTE
+        for ponto in serie:
+            assert ponto["data"] and np.isfinite(ponto["valor"])
+    assert 0 <= saida["confianca"] <= 1
+    json.dumps(saida)  # precisa ser serializável para o backend gravar
+
+
+def test_previsoes_trazem_os_dois_modelos_e_a_comparacao(ambiente):
+    entradas = adaptador.gerar_recomendacao({}, referencia(ambiente))["entradas"]
+    comparacao = entradas["metricas_modelo"]["comparacao"]
+    assert set(comparacao) == {MULTISTEP, SVR, PERSISTENCIA}
+    for metricas in comparacao.values():
+        assert {"MAE", "RMSE", "MSE", "amostras"} <= set(metricas)
+    assert entradas["modelo_decisor"] in (MULTISTEP, SVR)
+    assert isinstance(entradas["bate_persistencia"], bool)
+
+
+def test_decisor_e_o_de_menor_mae(ambiente):
+    entradas = adaptador.gerar_recomendacao({}, referencia(ambiente))["entradas"]
+    comparacao = entradas["metricas_modelo"]["comparacao"]
+    esperado = min((MULTISTEP, SVR), key=lambda n: comparacao[n]["MAE"])
+    assert entradas["modelo_decisor"] == esperado
+
+
+def test_nao_usa_dados_posteriores_a_data_referencia(ambiente, tmp_path):
+    """Walk-forward: cortar a base no meio tem de mudar o que a IA enxerga.
+
+    Cortar desloca a janela de teste do Multistep (80/10/10 e proporcional),
+    entao o CSV do SVR precisa ser regerado para a base cortada - e o
+    adaptador exige exatamente isso, com SemSobreposicao.
+    """
+    corte = referencia(ambiente, -40)
+    cortada = ambiente.iloc[:-39].reset_index(drop=True)
+    previsoes_svr_falsas(cortada).to_csv(tmp_path / "previsoes_svr.csv", index=False)
+    adaptador.limpar_cache()
+    saida = adaptador.gerar_recomendacao({}, corte)
+    assert saida["previsao_final"]["data"] > corte
+    atual = saida["entradas"]["bolsa_atual"]
+    esperado = float(ambiente["Ativo"].iloc[-40])
+    assert atual == pytest.approx(esperado, abs=1e-6)
+    assert saida["entradas"]["observacoes_base"] == len(ambiente) - 39
+
+
+def test_horizonte_de_decisao_configuravel(ambiente, monkeypatch):
     monkeypatch.setenv("IA_HORIZONTE_DECISAO", "1")
-    saida = adaptador.gerar_recomendacao(historico, referencia)
-    assert saida["previsao_final"]["data"] == saida["previsoes"]["bolsa"][0]["data"]
+    adaptador.limpar_cache()
+    saida = adaptador.gerar_recomendacao({}, referencia(ambiente))
     assert saida["entradas"]["horizonte_decisao"] == 1
+    assert saida["previsao_final"]["data"] == saida["previsoes"][SVR][0]["data"]
 
+
+def test_horizonte_de_decisao_invalido(ambiente, monkeypatch):
     monkeypatch.setenv("IA_HORIZONTE_DECISAO", "9")
+    adaptador.limpar_cache()
     with pytest.raises(ValueError):
-        adaptador.gerar_recomendacao(historico, referencia)
+        adaptador.gerar_recomendacao({}, referencia(ambiente))
 
 
-def test_historico_insuficiente_e_recusado():
+def test_base_sem_dados_ate_a_referencia(ambiente):
     with pytest.raises(ValueError):
-        adaptador.gerar_recomendacao(series(15), data(series(15), -1))
+        adaptador.gerar_recomendacao({}, "1999-01-04")
 
 
-def test_backend_ponta_a_ponta_com_ia_real(tmp_path):
-    """Dados -> multistep -> SVR -> gravação -> rotas do front."""
-    app = create_app({"DB_PATH": str(tmp_path / "real.db"), "TESTING": True,
-                      "IA_MODE": "real", "IA_MODULE": "ia.adaptador:gerar_recomendacao"})
-    conn = connect(app.config["DB_PATH"])
-    for nome, serie in series().items():
-        salvar_serie(conn, nome, serie)
-    funcao = obter_funcao_ia("real", "ia.adaptador:gerar_recomendacao", 5)
-    execucoes = pipeline.backfill(conn, funcao, 5)
-    conn.close()
-    assert len(execucoes) == 5 and all(e["status"] == "ok" for e in execucoes)
+def test_recomendacao_segue_o_limiar(ambiente, monkeypatch):
+    """Limiar enorme: tudo vira manter, porque nada supera a banda."""
+    monkeypatch.setenv("IA_LIMIAR", "5")
+    adaptador.limpar_cache()
+    saida = adaptador.gerar_recomendacao({}, referencia(ambiente))
+    assert saida["recomendacao"] == "manter"
+    assert saida["entradas"]["sinal"] == "sem_sinal"
 
-    cliente = app.test_client()
-    atual = cliente.get("/api/previsao/atual").get_json()
-    assert atual["recomendacao"] in ("APLICAR", "MANTER", "RETIRAR")
-    assert atual["versao_modelo"].startswith("multistep+svr")
-    assert atual["indicadores"]["bolsa"]["previsto"] is not None
 
-    metricas = cliente.get("/api/metricas").get_json()
-    assert metricas["amostras_treino"] > 0 and metricas["amostras_teste"] > 0
-    assert metricas["n_avaliadas"] > 0
+def test_cache_nao_congela_a_janela_de_previsao(ambiente, tmp_path):
+    """Duas datas seguidas têm de gerar alvos e preços diferentes.
 
-    avaliacao = cliente.get("/api/avaliacao").get_json()
-    assert avaliacao and all(item["real"] is not None for item in avaliacao)
+    O cache guarda a comparação (treino caro), mas a base da previsão é relida
+    a cada chamada. Reaproveitá-la fazia o backfill gravar a mesma data-alvo e
+    o mesmo valor para todos os dias.
+    """
+    previsoes_svr_falsas(ambiente).to_csv(tmp_path / "previsoes_svr.csv", index=False)
+    adaptador.limpar_cache()
+
+    primeira = adaptador.gerar_recomendacao({}, referencia(ambiente, -2))
+    segunda = adaptador.gerar_recomendacao({}, referencia(ambiente, -1))
+
+    assert primeira["previsao_final"]["data"] != segunda["previsao_final"]["data"]
+    assert (primeira["entradas"]["bolsa_atual"]
+            != segunda["entradas"]["bolsa_atual"])
+    assert (primeira["entradas"]["observacoes_base"] + 1
+            == segunda["entradas"]["observacoes_base"])

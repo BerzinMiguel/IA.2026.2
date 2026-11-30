@@ -24,10 +24,13 @@ Tela 1. Última execução gravada.
 {
   "data_atualizacao": "2026-11-13",
   "data_alvo": "2026-11-17",
-  "indicadores": {
-    "dolar":        { "atual": 5.31,  "previsto": 5.28 },
-    "bolsa":        { "atual": 37.80, "previsto": 38.12 },
-    "volatilidade": { "atual": 1.42,  "previsto": 1.35 }
+  "modelos": {
+    "real": 41.30,
+    "multistep": 41.18,
+    "svr": 41.24,
+    "decisor": "multistep",
+    "sinal": "sem_sinal",
+    "bate_persistencia": true
   },
   "fechamento_previsto": 38.65,
   "recomendacao": "APLICAR",
@@ -39,8 +42,17 @@ Tela 1. Última execução gravada.
 }
 ```
 
-`indicadores[*].previsto` é a saída dos **multistep**; `fechamento_previsto` é a
-saída do **SVR**; por isso os dois valores da bolsa são diferentes.
+`modelos` traz o fechamento real de hoje e a previsão de cada um dos dois
+modelos independentes para a data-alvo. `decisor` é o que venceu no MAE do
+conjunto de teste e gerou a recomendação; `fechamento_previsto` é a previsão
+dele.
+
+`sinal` é `alta`, `baixa` ou `sem_sinal` — este último quando a variação
+prevista não supera o erro típico do modelo, ou seja, está dentro do ruído.
+
+`bate_persistencia` é `false` quando o modelo vencedor ainda erra mais que
+repetir o preço de hoje. A tela mostra um aviso nesse caso, para não dar a
+impressão de que o vencedor é bom só por ter vencido o outro.
 
 `404` enquanto nenhuma previsão foi gerada: rode `POST /api/atualizar`.
 
@@ -240,7 +252,7 @@ SVR para cada horizonte. `502` se as fontes externas não responderem.
 | Rota | Para quê |
 |------|----------|
 | `GET /api/visao-geral` | todos os passos previstos, entradas da decisão e confiança |
-| `GET /api/desempenho` | métricas dos três indicadores, acerto das recomendações, série de erro |
+| `GET /api/desempenho` | métricas por indicador observado, acerto das recomendações, série de erro |
 | `GET /api/indicadores/{indicador}?inicio=&fim=` | série observada por intervalo de datas |
 
 ---

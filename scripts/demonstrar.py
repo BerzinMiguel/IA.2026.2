@@ -15,77 +15,93 @@ from backend.config import Config  # noqa: E402
 from backend.db import connect  # noqa: E402
 from backend.services.dados import carregar_historico, datas_disponiveis  # noqa: E402
 from ia import adaptador  # noqa: E402
+from ia.comparacao import MULTISTEP, PERSISTENCIA, SVR  # noqa: E402
 
 LARGURA = 72
 
 METODO = """
   ENTRADA
-    Tres series diarias, alinhadas pela intersecao de datas (um dia so entra
-    se existe nas tres). Nenhum dia faltante e preenchido artificialmente.
-      dolar          cotacao de venda (PTAX, Banco Central)
-      bolsa          fechamento da acao acompanhada
-      volatilidade   |ln(Pt / Pt-1)| * 100, associada a data t
+    dados/Base_Completa.xlsx, alinhada pela intersecao de datas: um dia so
+    entra se existe nas tres series. Nenhum dia faltante e preenchido.
+      Data                   pregao
+      Dolar                  cotacao de venda (PTAX, Banco Central)
+      Ativo                  fechamento da acao acompanhada
+      Volatividade do ativo  |ln(Pt / Pt-1)| * 100, associada a data t
 
-  ETAPA 1 - MULTISTEP, um para cada serie
-    Regressao linear direta por minimos quadrados sobre os d ultimos valores:
-        y[t+h] = b0 + b1*y[t-d+1] + ... + bd*y[t]
-    Um modelo por horizonte h, coeficientes por pinv(X) @ y. A normalizacao
-    Min-Max e ajustada somente no treino e reaplicada ao resto, para que a
-    escala nao carregue informacao de dados futuros.
-    Saida: previsao dos tres indicadores para t+1 ... t+H.
+    Os modelos usam apenas a coluna Ativo. Dolar e volatilidade ficam na base
+    como contexto, mas nenhum dos dois modelos atuais os consome.
 
-  ETAPA 2 - SVR, um para cada horizonte
-    Kernel RBF sobre Min-Max ajustado no treino. C, gamma e epsilon saem de
-    uma busca em grade escolhida pelo menor MSE na validacao.
-      entrada  dolar e volatilidade previstos para aquele horizonte
-      alvo     a VARIACAO do fechamento, bolsa[t+h] / bolsa[t] - 1
-    O alvo e variacao, nao nivel de preco. No nivel, a faixa do treino
-    (14 a 43 reais) quase nao cruza a do teste (29 a 60) e a busca por menor
-    MSE converge para um preditor constante. A previsao volta para reais
-    como bolsa[t] * (1 + variacao), e as metricas ficam em reais.
-    O treino percorre a serie em janela expansiva: cada origem usa apenas as
-    linhas ate ela, inclusive para calcular a escala. A separacao e temporal e
-    estrita em treino/validacao/teste: os alvos de cada parte sao anteriores a
-    primeira origem da parte seguinte, sem sobreposicao.
+  DOIS MODELOS INDEPENDENTES
+    Ambos recebem as d ultimas observacoes do fechamento e preveem t+1 e t+2.
+    O SVR NAO consome a saida do Multistep: sao caminhos paralelos sobre a
+    mesma serie, comparados no fim.
 
-  ETAPA 3 - DECISAO
-        variacao = (previsto - atual) / atual
-        acima de +limiar  -> aplicar
-        abaixo de -limiar -> retirar
-        entre os dois     -> manter
-    A confianca e a distancia relativa ao limiar, saturada em 1,0. Nao e
-    probabilidade: so serve para ordenar dias entre si.
+      Multistep   regressao linear direta por minimos quadrados sobre os d
+                  ultimos valores, um conjunto de coeficientes por horizonte,
+                  resolvido por pinv(X) @ y.
+
+      SVR         kernel RBF sobre Min-Max ajustado no treino. C, gamma e
+                  epsilon vieram de uma busca em grade escolhida pelo menor
+                  MSE na validacao, e ficam fixos no artefato salvo.
+
+    A normalizacao Min-Max e ajustada somente no treino e reaplicada ao resto,
+    para que a escala nao carregue informacao de dados futuros. A separacao e
+    temporal e estrita em treino, validacao e teste.
+
+  COMPARACAO
+    As previsoes dos dois sao alinhadas por (origem, data-alvo, horizonte) e
+    avaliadas na mesma janela de teste. Comparar MAE entre recortes diferentes
+    nao significa nada, por isso so entram datas que os dois previram.
+    Vence o de menor MAE, e e ele quem gera a recomendacao.
 
   BASELINE, O CRITERIO DE ACEITE
     Junto das metricas vai a persistencia: o preco em t+h e o preco de hoje.
-    E o modelo trivial. Um SVR que nao bate esses numeros nao justifica
+    E o modelo trivial. Um modelo que nao bate esses numeros nao justifica
     existir, por melhor que seja o MSE dele contra si mesmo.
 
+  DECISAO
+    O sinal sai da variacao prevista contra o limiar:
+        acima de +limiar  -> alta
+        abaixo de -limiar -> baixa
+        entre os dois     -> sem sinal
+    `sem sinal` significa que a variacao prevista nao supera o erro tipico do
+    modelo, ou seja, esta dentro do ruido.
+
+    A recomendacao cruza esse sinal com a posicao do usuario:
+                     alta          sem sinal   baixa
+      sem posicao    APLICAR       MANTER      MANTER
+      com posicao    APLICAR MAIS  MANTER      RETIRAR
+    Nunca sai RETIRAR para quem nao tem posicao. O preco de entrada nao entra
+    na decisao, apenas no relato de resultado.
+
   POR QUE WALK-FORWARD
-    Cada execucao recebe do backend apenas o historico ate a data de
-    referencia. A previsao do dia 10 e feita com o que existia no dia 10 e
-    so depois e comparada ao fechamento real do dia-alvo. Avaliar de outro
-    jeito - treinando com a serie toda e medindo no meio dela - produz um
-    erro menor e sem significado.
+    Cada execucao recebe apenas o historico ate a data de referencia. A
+    previsao do dia 10 e feita com o que existia no dia 10 e so depois e
+    comparada ao fechamento real do dia-alvo. Avaliar de outro jeito,
+    treinando com a serie toda e medindo no meio dela, produz um erro menor e
+    sem significado.
 """
 
 LIMITE = """
   RESOLVIDO - o colapso em preditor constante
-    Enquanto o alvo era o nivel do preco, o SVR com kernel RBF nao conseguia
-    extrapolar acima da faixa vista no treino. A busca em grade escolhia o
-    menor C e o menor gamma possiveis, o modelo virava uma constante (28,08
-    para qualquer entrada) e a recomendacao era retirar todo dia, com
-    confianca 1,0. Treinar sobre variacao resolveu: o alvo passou a ter a
-    mesma faixa no treino e no teste, e o MAE em h=2 caiu de 11,39 para 0,85.
+    Numa arquitetura anterior o SVR previa o nivel do preco e consumia as
+    previsoes multistep de dolar e volatilidade. Como o preco sobe ao longo da
+    serie, treino e teste caiam em faixas que quase nao se cruzavam, a busca em
+    grade escolhia o menor C e o menor gamma possiveis, e o modelo virava uma
+    constante: respondia o mesmo valor para qualquer entrada e recomendava
+    retirar todo dia, com confianca 1,0.
+
+  ATENCAO - a faixa de normalizacao envelhece
+    O SVR com kernel RBF nao extrapola alem da faixa de precos vista no treino.
+    Por isso a atualizacao diaria retreina o modelo com os hiperparametros ja
+    selecionados: sem isso, o artefato salvo fica preso a uma faixa antiga e as
+    previsoes travam no teto quando o preco sobe para um patamar novo.
 
   LIMITE QUE PERMANECE - o ganho sobre a baseline e minimo
-    O modelo empata com a persistencia: bate ela por cerca de 1% no MAE em
-    h=1 e menos que isso em h=2. Dolar e volatilidade praticamente nao
-    carregam informacao sobre a variacao da acao em um ou dois pregoes, o que
-    e o esperado para dados diarios. Os parametros escolhidos pela grade
-    mudam muito conforme o recorte, sinal de que a busca esta ajustando ruido
-    da validacao. O resultado honesto do trabalho e este: a cadeia funciona,
-    esta medida de forma correta, e o poder preditivo e baixo.
+    Os dois modelos empatam com a persistencia ou perdem dela. O fechamento de
+    uma acao em um ou dois pregoes e proximo de um passeio aleatorio, e isso e
+    o esperado para dados diarios. O resultado honesto do trabalho e este: a
+    cadeia funciona, esta medida de forma correta, e o poder preditivo e baixo.
 """
 
 
@@ -115,65 +131,65 @@ def main():
         print(f"    dimensao (lags)        {opcoes['dimensao']}")
         print(f"    horizonte              {opcoes['horizonte']} pregoes")
         print(f"    limiar da decisao      {opcoes['limiar'] * 100:.1f}%")
-        print(f"    minimo de treino       {opcoes['minimo_treino']} observacoes")
-        janela = opcoes["max_obs"] or "serie inteira"
-        print(f"    janela de treino       {janela}")
-        print(f"    artefato pre-treinado  {opcoes['artefato'] or 'nenhum, treina agora'}")
+        print(f"    base                   {opcoes['base']}")
+        print(f"    artefato do SVR        {opcoes['modelo_svr']}")
 
     titulo(2, f"ENTRADA: o que a IA enxerga em {data_ref}")
     for nome, serie in historico.items():
-        print(f"  {nome:13} {len(serie):5} observacoes   ultimo fechamento: {serie.iloc[-1]:.4f}")
+        print(f"  {nome:13} {len(serie):5} observacoes   ultimo valor: {serie.iloc[-1]:.4f}")
     print(f"\n  Ultima data de cada serie: {max(s.index.max() for s in historico.values()).date()}")
     print("  Nenhuma linha posterior a data de referencia foi carregada.")
 
-    titulo(3, "MULTISTEP + SVR + DECISAO")
+    titulo(3, "MULTISTEP E SVR, EM PARALELO")
     print("  Treinando e prevendo...\n")
     saida = adaptador.gerar_recomendacao(historico, data_ref)
-
-    print(f"  Modelo: {saida['versao_modelo']}\n")
-    print("  Etapa 1, previsao multistep de cada indicador:")
-    for indicador, pontos in saida["previsoes"].items():
-        valores = ", ".join(f"{p['data']}: {p['valor']:.4f}" for p in pontos)
-        print(f"    {indicador:13} {valores}")
-
     entradas = saida["entradas"]
     final = saida["previsao_final"]
-    print("\n  Etapa 2, o SVR consolida as tres previsoes em um fechamento:")
-    print(f"    fechamento atual   {entradas['bolsa_atual']:.4f}")
-    print(f"    previsto p/ {final['data']}   {final['valor']:.4f}")
-    print(f"    variacao prevista  {entradas['variacao_prevista_pct']:+.3f}%")
 
-    print(f"\n  Etapa 3, regra de decisao (limiar de {entradas['limiar_pct']:.1f}%):")
-    print(f"    acima de +{entradas['limiar_pct']:.1f}%  -> aplicar")
-    print(f"    abaixo de -{entradas['limiar_pct']:.1f}%  -> retirar")
-    print("    entre os dois      -> manter")
-    print(f"\n    RECOMENDACAO: {saida['recomendacao'].upper()}   (confianca {saida['confianca']})")
+    print(f"  Modelo: {saida['versao_modelo']}\n")
+    print("  Previsao de cada modelo para o fechamento da acao:")
+    for modelo, pontos in saida["previsoes"].items():
+        valores = ", ".join(f"{p['data']}: {p['valor']:.4f}" for p in pontos)
+        marca = "  <- decide" if modelo == entradas["modelo_decisor"] else ""
+        print(f"    {modelo:11} {valores}{marca}")
 
-    titulo(4, "QUALIDADE DO MODELO (corte de teste do treino do SVR)")
+    titulo(4, "COMPARACAO NA MESMA JANELA DE TESTE")
     metricas = entradas["metricas_modelo"]
-    baseline = metricas.get("baseline_persistencia") or {}
-    for chave, valor in metricas.items():
-        if chave != "baseline_persistencia":
-            print(f"  {chave:24} {valor}")
-    if baseline:
-        print()
-        print("  COMPARACAO COM A BASELINE (previsto = preco de hoje)")
-        print(f"    {'':10} {'MAE':>10} {'RMSE':>10} {'MAPE_pct':>10}")
-        for nome, fonte in (("modelo", metricas), ("baseline", baseline)):
-            print(f"    {nome:10} {fonte['MAE']:10.4f} {fonte['RMSE']:10.4f} {fonte['MAPE_pct']:10.4f}")
-        ganho = 100 * (baseline["MAE"] - metricas["MAE"]) / baseline["MAE"]
-        print(f"    ganho do modelo sobre a baseline, em MAE: {ganho:+.2f}%")
-    print("\n  MAE e RMSE estao na unidade do preco; MAPE, em percentual.")
-    print("  O ultimo alvo de treino e anterior a primeira origem de teste.")
+    comparacao = metricas["comparacao"]
+    periodo = metricas["periodo_teste"]
+    print(f"  Janela: {periodo['primeira_origem']} a {periodo['ultima_origem']}"
+          f"   ({comparacao[SVR]['amostras']} amostras)\n")
+    print(f"    {'':13} {'MAE':>10} {'RMSE':>10} {'MSE':>10}")
+    for nome in (MULTISTEP, SVR, PERSISTENCIA):
+        e = comparacao[nome]
+        print(f"    {nome:13} {e['MAE']:10.4f} {e['RMSE']:10.4f} {e['MSE']:10.4f}")
+    print(f"\n  Vence o de menor MAE: {entradas['modelo_decisor'].upper()}")
+    if entradas["bate_persistencia"]:
+        print("  Ele supera a persistencia, entao justifica existir.")
+    else:
+        print("  ATENCAO: ele NAO supera a persistencia. Vencer o outro modelo")
+        print("  nao significa ser melhor que repetir o preco de hoje.")
+    print("\n  MAE, RMSE e MSE estao na unidade do preco.")
 
-    titulo(5, "CONTRATO ENTREGUE AO BACKEND")
+    titulo(5, "DECISAO")
+    print(f"  fechamento atual   {entradas['bolsa_atual']:.4f}")
+    print(f"  previsto p/ {final['data']}   {final['valor']:.4f}")
+    print(f"  variacao prevista  {entradas['variacao_prevista_pct']:+.3f}%")
+    print(f"\n  Limiar de {entradas['limiar_pct']:.1f}%  ->  sinal: {entradas['sinal'].upper()}")
+    print(f"    RECOMENDACAO: {saida['recomendacao'].upper()}"
+          f"   (confianca {saida['confianca']})")
+    print("\n  Esta e a recomendacao para quem NAO informou posicao.")
+    print("  Com quantidade e cotacao de compra, POST /api/decisao devolve")
+    print("  APLICAR MAIS ou RETIRAR conforme a matriz da secao 1.")
+
+    titulo(6, "CONTRATO ENTREGUE AO BACKEND")
     print(json.dumps(saida, ensure_ascii=False, indent=2)[:1200])
     print("  ...")
     print("\n  O backend valida esse dicionario e grava em execucoes/previsoes.")
     print("  Qualquer campo fora do contrato vira HTTP 502, sem gravar nada.")
 
     if not a.sem_explicacao:
-        titulo(6, "LIMITE CONHECIDO DO MODELO")
+        titulo(7, "LIMITES CONHECIDOS")
         print(LIMITE)
     conn.close()
 

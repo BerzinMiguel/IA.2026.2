@@ -532,3 +532,26 @@ select:focus { outline: none; border-color: var(--dourado); }
 }
 .status-atualizacao.oculto { display: none; }
 .status-atualizacao.erro { color: #f0a9a2; }
+
+/* ===== Comparação Multistep x SVR (Etapa 5) ===== */
+.comparacao-modelos { margin-top: 18px; }
+.comparacao-modelos > .rotulo { margin: 0 0 10px; }
+.comparacao-modelos > .rotulo strong { color: var(--titulo); }
+
+/* O modelo escolhido para decidir ganha destaque, para a tela não deixar
+   ambíguo de quem saiu a recomendação. */
+.card.indicador.decisor { border-color: var(--dourado); }
+.card.indicador.decisor .rotulo::after {
+  content: " · decide";
+  color: var(--dourado);
+  font-size: .72rem;
+  letter-spacing: .03em;
+}
+
+.nota-comparacao {
+  margin: 12px 0 0;
+  font-size: .8rem;
+  line-height: 1.5;
+  color: var(--neutro);
+}
+.nota-comparacao.oculto { display: none; }

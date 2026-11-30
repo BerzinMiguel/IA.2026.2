@@ -8,7 +8,7 @@ class Config:
     # Banco local (SQLite) com o histórico de cotações, previsões e recomendações
     DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "dados" / "app.db"))
 
-    # Pasta das planilhas geradas pelo tratamento de dados (ia/tratamento.py)
+    # Pasta das planilhas geradas pelo tratamento de dados (ia/Tratamento_Dados.py)
     DATA_DIR = os.getenv("DATA_DIR", str(BASE_DIR / "dados"))
 
     # Front servido pelo próprio backend em "/" (mesma origem, sem CORS)

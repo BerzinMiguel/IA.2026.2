@@ -1,50 +1,60 @@
-"""Ponte entre a IA (Multistep + SVR) e o backend.
+"""Ponte entre a IA (Multistep + SVR independentes) e o backend.
 
 O backend chama uma função, sempre com o mesmo contrato:
 
     gerar_recomendacao(historico: dict[str, pd.Series], data_referencia: str) -> dict
 
-`historico` traz as chaves "dolar", "bolsa" e "volatilidade", cada uma com os
-valores somente até `data_referencia` (garantia do backend). Aqui esses dados
-são alinhados pela interseção de datas (`carregar_bases`), passam pelos três
-multistep e pelo SVR por horizonte, e voltam no formato que
-`backend/services/ia.py` valida e grava.
+Arquitetura (definida pelo grupo em 30/11/2026)
+-----------------------------------------------
+Multistep e SVR são modelos **independentes**: cada um prevê o fechamento em
+t+1 e t+2 a partir da própria série de preços, e o SVR não consome a saída do
+Multistep. O sistema roda os dois nas mesmas datas, compara pelo MAE do
+conjunto de teste e usa o vencedor para a decisão.
+
+A persistência ("o preço em t+h é o de hoje") viaja junto como critério de
+aceite. Hoje ela ganha dos dois modelos, e o campo `bate_persistencia` carrega
+esse fato para a tela em vez de escondê-lo.
+
+`previsoes` deixou de ser dólar/bolsa/volatilidade e passou a ser o que a
+comparação produz: o real conhecido, a previsão do Multistep e a do SVR. Os
+indicadores dólar e volatilidade continuam no banco como cotações observadas,
+mas não são mais previstos — nenhum dos dois modelos novos os usa.
 
 Variáveis de ambiente, todas opcionais:
 
-    IA_DIMENSAO           lags usados pelo multistep (12)
+    IA_DIMENSAO           lags usados pelos modelos (12)
     IA_HORIZONTE          passos previstos (2)
-    IA_MINIMO_TREINO      observações mínimas antes da primeira origem (60)
     IA_LIMIAR             banda de indiferença da decisão (0.02)
-    IA_MAX_OBS_TREINO     usa só as N últimas observações (0 = a série toda)
-    IA_FRACAO_VALIDACAO   fração das origens usada na validação (0.2)
-    IA_FRACAO_TESTE       fração das origens usada no teste (0.2)
-    IA_ARTEFATO           pipeline.joblib já treinado, dispensa treinar
     IA_HORIZONTE_DECISAO  horizonte usado na decisão (0 = o último)
+    IA_BASE               caminho da Base_Completa.xlsx
+    IA_MODELO_SVR         caminho do modelo_svr_univariado.joblib
+    IA_PREVISOES_SVR      caminho do previsoes_svr.csv (avaliação do SVR)
 
-Treino e cache
---------------
-Treinar percorre todas as origens da série e custa dezenas de segundos, então o
-pipeline treinado fica em cache no processo. O cache só é reaproveitado quando
-foi treinado com dados anteriores ou iguais à `data_referencia` pedida, o que
-mantém o backfill walk-forward sem vazamento: o modelo do dia 10 nunca viu o
-dia 11. Pedir uma data mais antiga que o treino em cache força um novo treino.
-Em produção o processo diário é novo a cada execução, portanto treina com os
-dados do dia. Para congelar um modelo, treine com `scripts/treinar_svr.py` e
-aponte `IA_ARTEFATO` para o `pipeline.joblib` gerado.
+Cache
+-----
+Comparar exige treinar o Multistep sobre a base inteira, o que custa segundos.
+O resultado fica em cache no processo, chaveado pela configuração e pela data
+de referência, e só é reaproveitado para datas iguais ou posteriores — o mesmo
+cuidado walk-forward de antes: o modelo do dia 10 nunca viu o dia 11.
 """
 from __future__ import annotations
 
 import os
 import threading
+from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
-from ia.svr.integracao import PipelineIntegrado, carregar_bases
+from ia import comparacao
+from ia.comparacao import MULTISTEP, PERSISTENCIA, SVR
+from ia.decisao import classificar_sinal
 
-INDICADORES = ("dolar", "bolsa", "volatilidade")
+RAIZ = Path(__file__).resolve().parent.parent
+MODELO_SVR_PADRAO = RAIZ / "resultados_svr_univariado" / "modelo_svr_univariado.joblib"
+PREVISOES_SVR_PADRAO = RAIZ / "resultados_svr_univariado" / "previsoes_svr.csv"
 
-_CACHE: dict = {"chave": None, "pipeline": None, "treinado_ate": None}
+_CACHE: dict = {"chave": None, "dados": None, "ate": None}
 _TRAVA = threading.Lock()
 
 
@@ -53,152 +63,168 @@ def _opcoes() -> dict:
     return {
         "dimensao": int(os.getenv("IA_DIMENSAO", "12")),
         "horizonte": int(os.getenv("IA_HORIZONTE", "2")),
-        "minimo_treino": int(os.getenv("IA_MINIMO_TREINO", "60")),
         "limiar": float(os.getenv("IA_LIMIAR", "0.02")),
-        "max_obs": int(os.getenv("IA_MAX_OBS_TREINO", "0")),
-        # 0.2/0.2 = 60/20/20. Para o 80/10/10 use 0.1 e 0.1.
-        "fracao_validacao": float(os.getenv("IA_FRACAO_VALIDACAO", "0.2")),
-        "fracao_teste": float(os.getenv("IA_FRACAO_TESTE", "0.2")),
-        "artefato": os.getenv("IA_ARTEFATO") or None,
         "horizonte_decisao": int(os.getenv("IA_HORIZONTE_DECISAO", "0")),
+        "base": os.getenv("IA_BASE") or str(comparacao.BASE_COMPLETA),
+        "modelo_svr": os.getenv("IA_MODELO_SVR") or str(MODELO_SVR_PADRAO),
+        "previsoes_svr": os.getenv("IA_PREVISOES_SVR") or str(PREVISOES_SVR_PADRAO),
     }
 
 
 def limpar_cache() -> None:
-    """Descarta o pipeline em memória (usado nos testes e ao trocar de modelo)."""
+    """Descarta a comparação em memória (usado nos testes e ao trocar de modelo)."""
     with _TRAVA:
-        _CACHE.update(chave=None, pipeline=None, treinado_ate=None)
+        _CACHE.update(chave=None, dados=None, ate=None)
 
 
-def _quadros(historico: dict[str, pd.Series]) -> list[pd.DataFrame]:
-    """Series do backend -> DataFrames no formato esperado por `carregar_bases`."""
-    quadros = []
-    for indicador in INDICADORES:
-        serie = historico.get(indicador)
-        if serie is None or serie.dropna().empty:
-            raise ValueError(f"histórico sem dados de {indicador}")
-        serie = serie.dropna().sort_index()
-        serie = serie[~serie.index.duplicated(keep="last")]
-        coluna = "Volatilidade_Diaria" if indicador == "volatilidade" else "Valor"
-        quadros.append(pd.DataFrame({
-            "Data": pd.to_datetime(serie.index),
-            coluna: serie.to_numpy(dtype=float),
-        }))
-    return quadros
+def _carregar_svr(caminho: str):
+    """Carrega o SVRUnivariado sem passar por ia.svr.__init__."""
+    import importlib.util
+
+    arquivo = RAIZ / "ia" / "svr" / "svr_univariado.py"
+    spec = importlib.util.spec_from_file_location("ia_svr_univariado", arquivo)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo.SVRUnivariado.carregar(caminho)
 
 
-def _treinar(quadros: list[pd.DataFrame], opcoes: dict) -> PipelineIntegrado:
-    if opcoes["max_obs"]:
-        quadros = [quadro.tail(opcoes["max_obs"]) for quadro in quadros]
-    pipeline = PipelineIntegrado(
-        dimensao=opcoes["dimensao"],
-        horizonte=opcoes["horizonte"],
-        minimo_treino=opcoes["minimo_treino"],
-        limiar=opcoes["limiar"],
-        fracao_validacao=opcoes["fracao_validacao"],
-        fracao_teste=opcoes["fracao_teste"],
+def _comparar(opcoes: dict, limite: pd.Timestamp) -> dict:
+    """Roda os dois modelos até `limite` e devolve métricas e vencedor."""
+    base = _base_ate(opcoes, limite)
+    multistep = comparacao.previsoes_multistep(
+        base, opcoes["dimensao"], opcoes["horizonte"]
     )
-    pipeline.treinar(*quadros)  # sem pasta_saida: nada é gravado em disco aqui
-    return pipeline
+    svr = comparacao.previsoes_svr(opcoes["previsoes_svr"])
+    svr = svr[svr["data_alvo"] <= limite]
+    alinhado = comparacao.alinhar(multistep, svr)
+    return {
+        "alinhado": alinhado,
+        "comparacao": comparacao.comparar(alinhado),
+    }
 
 
-def _carregar_artefato(caminho: str, data_referencia: pd.Timestamp) -> PipelineIntegrado:
-    pipeline = PipelineIntegrado.carregar(caminho)
-    if pipeline.limite_treino > data_referencia:
-        raise ValueError(
-            f"{caminho} foi treinado com dados até {pipeline.limite_treino.date()}, "
-            f"posteriores a {data_referencia.date()}; isso vazaria o futuro na avaliação"
-        )
-    return pipeline
+def _base_ate(opcoes: dict, limite: pd.Timestamp) -> pd.DataFrame:
+    """Base cortada na data de referência; nunca vem do cache.
 
-
-def _obter_pipeline(quadros, data_referencia: pd.Timestamp, opcoes: dict) -> PipelineIntegrado:
-    """Devolve um pipeline treinado somente com dados até `data_referencia`."""
-    chave = (opcoes["dimensao"], opcoes["horizonte"], opcoes["minimo_treino"],
-             opcoes["limiar"], opcoes["max_obs"], opcoes["artefato"],
-             opcoes["fracao_validacao"], opcoes["fracao_teste"])
-    if (_CACHE["chave"] == chave and _CACHE["pipeline"] is not None
-            and _CACHE["treinado_ate"] <= data_referencia):
-        return _CACHE["pipeline"]
-
-    if opcoes["artefato"]:
-        pipeline = _carregar_artefato(opcoes["artefato"], data_referencia)
-        treinado_ate = pipeline.limite_treino
-    else:
-        pipeline = _treinar(quadros, opcoes)
-        treinado_ate = data_referencia
-
-    _CACHE.update(chave=chave, pipeline=pipeline, treinado_ate=treinado_ate)
-    return pipeline
-
-
-def _datas_alvo(origem: pd.Timestamp, horizonte: int) -> pd.DatetimeIndex:
-    """Próximos `horizonte` dias úteis após a última observação.
-
-    Não considera feriados da B3: se a data-alvo cair em feriado, o backend
-    simplesmente não encontra fechamento real e aquela previsão fica sem
-    comparação (`real` nulo), em vez de ser comparada com o dia errado.
+    Reaproveitar a base junto com a comparação congelava a janela de previsão:
+    o backfill gravava a mesma data-alvo e o mesmo valor para todos os dias.
     """
-    return pd.bdate_range(origem + pd.Timedelta(days=1), periods=horizonte)
+    base = comparacao.carregar_base(opcoes["base"])
+    base = base[base["Data"] <= limite].reset_index(drop=True)
+    if base.empty:
+        raise ValueError(f"sem dados na base até {limite.date()}")
+    return base
+
+
+def _obter(opcoes: dict, limite: pd.Timestamp) -> dict:
+    chave = tuple(sorted(opcoes.items()))
+    if (_CACHE["chave"] == chave and _CACHE["dados"] is not None
+            and _CACHE["ate"] <= limite):
+        return _CACHE["dados"]
+    dados = _comparar(opcoes, limite)
+    _CACHE.update(chave=chave, dados=dados, ate=limite)
+    return dados
+
+
+def _datas_alvo(origem: pd.Timestamp, horizonte: int) -> list[str]:
+    """Próximos dias úteis após a origem. Não considera feriados da B3."""
+    datas = pd.bdate_range(origem + pd.Timedelta(days=1), periods=horizonte)
+    return [d.date().isoformat() for d in datas]
 
 
 def gerar_recomendacao(historico: dict[str, pd.Series], data_referencia: str) -> dict:
     opcoes = _opcoes()
     limite = pd.Timestamp(data_referencia).normalize()
-
-    quadros = _quadros(historico)
-    # Corta de novo pela data de referência: o backend já entrega o histórico
-    # truncado, mas o treino não deve depender disso.
-    quadros = [quadro[quadro.Data <= limite] for quadro in quadros]
-    dados, avisos = carregar_bases(*quadros)
-    if dados.empty:
-        raise ValueError(f"sem datas comuns às três séries até {data_referencia}")
+    horizonte = opcoes["horizonte"]
+    decisao = opcoes["horizonte_decisao"] or horizonte
+    if not 1 <= decisao <= horizonte:
+        raise ValueError(f"IA_HORIZONTE_DECISAO deve estar entre 1 e {horizonte}")
 
     with _TRAVA:
-        pipeline = _obter_pipeline(quadros, limite, opcoes)
-        horizonte = pipeline.horizonte
-        decisao = opcoes["horizonte_decisao"] or horizonte
-        if not 1 <= decisao <= horizonte:
-            raise ValueError(f"IA_HORIZONTE_DECISAO deve estar entre 1 e {horizonte}")
-        # A janela de previsão é sempre a atual; os modelos continuam os do treino.
-        pipeline.dados, pipeline.avisos = dados, avisos
-        resposta = pipeline.prever(_datas_alvo(dados.Data.iloc[-1], horizonte))
+        resultado = _obter(opcoes, limite)["comparacao"]
+        base = _base_ate(opcoes, limite)
+        if decisao not in resultado:
+            raise ValueError(f"sem comparação para o horizonte {decisao}")
 
-    pontos = resposta["previsoes"]
-    escolhido = pontos[decisao - 1]
-    variacao = escolhido["variacao_prevista_pct"]
-    limiar_pct = pipeline.limiar * 100
-    metricas = pipeline.metricas[str(decisao)]
-    atuais = {nome: float(dados.iloc[-1][nome]) for nome in INDICADORES}
+        serie = base[comparacao.COLUNA_ATIVO].astype(float)
+        preco_atual = float(serie.iloc[-1])
+        origem = base["Data"].iloc[-1]
+        datas = _datas_alvo(origem, horizonte)
 
+        # Previsão futura: o Multistep treinado na base até a origem e o SVR
+        # salvo pela Lays, ambos sobre a mesma janela de fechamentos.
+        svr_modelo = _carregar_svr(opcoes["modelo_svr"])
+        previsto_svr = svr_modelo.prever(serie.tail(svr_modelo.dimension).tolist())
+        previsto_ms = _prever_multistep_futuro(base, opcoes["dimensao"], horizonte)
+
+    escolhido = resultado[decisao]["modelo_decisor"]
+    previsto = {MULTISTEP: previsto_ms, SVR: previsto_svr}[escolhido]
+    valor_final = float(previsto[decisao])
+    if not np.isfinite(valor_final) or valor_final <= 0:
+        raise ValueError("modelo produziu previsão não positiva ou não finita")
+
+    variacao = (valor_final / preco_atual - 1) * 100
+    limiar_pct = opcoes["limiar"] * 100
+    sinal = classificar_sinal(variacao, limiar_pct)
+    recomendacao = {"alta": "aplicar", "baixa": "retirar"}.get(sinal, "manter")
+
+    metricas = resultado[decisao]["metricas"]
     return {
-        "versao_modelo": (f"multistep+svr-d{pipeline.dimensao}-h{horizonte}"
-                          f"-t{metricas['ultimo_alvo_treino']}"),
+        "versao_modelo": (f"multistep+svr-indep-d{opcoes['dimensao']}"
+                          f"-h{horizonte}-{escolhido}"),
+        # Agora são os dois modelos, não os três indicadores.
         "previsoes": {
-            indicador: [
-                {"data": ponto["data_alvo"],
-                 "valor": round(float(ponto["indicadores"][indicador]["previsto"]), 6)}
-                for ponto in pontos
-            ]
-            for indicador in INDICADORES
+            MULTISTEP: [{"data": datas[h - 1], "valor": round(float(previsto_ms[h]), 6)}
+                        for h in range(1, horizonte + 1)],
+            SVR: [{"data": datas[h - 1], "valor": round(float(previsto_svr[h]), 6)}
+                  for h in range(1, horizonte + 1)],
         },
-        "previsao_final": {"data": escolhido["data_alvo"],
-                           "valor": round(float(escolhido["fechamento_previsto"]), 6)},
-        "recomendacao": escolhido["recomendacao"].lower(),
-        # Distância relativa ao limiar, não probabilidade: 1.0 = variação prevista
-        # de duas vezes o limiar ou mais.
+        "previsao_final": {"data": datas[decisao - 1], "valor": round(valor_final, 6)},
+        "recomendacao": recomendacao,
         "confianca": (round(min(1.0, abs(variacao) / (2 * limiar_pct)), 3)
                       if limiar_pct > 0 else None),
         "entradas": {
-            "bolsa_atual": round(atuais["bolsa"], 6),
-            "dolar_atual": round(atuais["dolar"], 6),
-            "volatilidade_atual": round(atuais["volatilidade"], 6),
-            "variacao_prevista_pct": variacao,
+            "bolsa_atual": round(preco_atual, 6),
+            "variacao_prevista_pct": round(variacao, 3),
             "limiar_pct": round(limiar_pct, 4),
             "horizonte_decisao": decisao,
-            "observacoes_alinhadas": int(len(dados)),
-            "metricas_modelo": metricas,
-            "avisos": resposta["avisos"],
-            "aviso": escolhido["aviso"],
+            "sinal": sinal,
+            "modelo_decisor": escolhido,
+            "bate_persistencia": resultado[decisao]["bate_persistencia"],
+            "observacoes_base": int(len(base)),
+            "metricas_modelo": {
+                "MAE": metricas[escolhido]["MAE"],
+                "RMSE": metricas[escolhido]["RMSE"],
+                "MSE": metricas[escolhido]["MSE"],
+                "amostras_teste": metricas[escolhido]["amostras"],
+                "comparacao": {nome: metricas[nome] for nome in
+                               (MULTISTEP, SVR, PERSISTENCIA)},
+                "periodo_teste": resultado[decisao]["periodo"],
+            },
         },
     }
+
+
+def _prever_multistep_futuro(base: pd.DataFrame, dimensao: int, horizonte: int) -> dict:
+    """Previsão do Multistep para as próximas datas, a partir do .npz salvo.
+
+    O criarModelo() do Ryan treina e grava coeficientes e escala; aqui só
+    aplicamos a janela mais recente, sem alterar o código dele.
+    """
+    from ia.multistep import Multistep
+
+    indice = list(base.columns).index(comparacao.COLUNA_ATIVO) + 1
+    modelo = Multistep(Dimensao=dimensao, Horizonte=horizonte, IndiceColuna=indice)
+    modelo.criarModelo()
+    coefs = modelo.Modelo
+
+    serie = base[comparacao.COLUNA_ATIVO].astype(float).to_numpy()
+    dados = np.load(modelo.PastaSaida / "modelo_multistep.npz")
+    minimo, maximo = float(dados["minData"]), float(dados["maxData"])
+
+    janela = (serie[-dimensao:] - minimo) / (maximo - minimo)
+    # Mesma ordem do shift usado no treino: observação mais recente primeiro.
+    entrada = np.r_[janela[::-1], 1.0]
+    previsto = entrada @ coefs
+    return {h: float(previsto[h - 1] * (maximo - minimo) + minimo)
+            for h in range(1, horizonte + 1)}

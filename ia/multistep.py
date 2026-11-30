@@ -3,9 +3,13 @@
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from Tratamento_Dados import selecionar_coluna
-# Permite importar este módulo tanto como ia.Multistep quanto executado dentro
-# da pasta ia.
+# Permite importar este módulo tanto como ia.multistep quanto executado dentro
+# da pasta ia. O import absoluto é o que vale quando o backend usa o pacote;
+# o relativo ao arquivo cobre quem roda `python multistep.py` de dentro de ia/.
+try:
+    from ia.Tratamento_Dados import selecionar_coluna
+except ImportError:  # executado de dentro da própria pasta ia/
+    from Tratamento_Dados import selecionar_coluna
 
 # Caminho da planilha; use selecionar_coluna(numero, CAMINHO_BASE) na classe.
 CAMINHO_BASE = Path(__file__).resolve().parent.parent / "dados" / "Base_Completa.xlsx"
