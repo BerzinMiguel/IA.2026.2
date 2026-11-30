@@ -137,7 +137,7 @@ def test_contrato_rejeita_saida_ruim():
     with pytest.raises(ContratoInvalido):
         validar_saida({"versao_modelo": "x", "previsoes": {}, "previsao_final": {},
                        "recomendacao": "comprar"})
-    # data_alvo nula: PipelineIntegrado devolve null sem calendário futuro
+    # data_alvo nula: a IA devolve null quando não há calendário futuro
     sem_data = {
         "versao_modelo": "x",
         "previsoes": {i: [{"data": None, "valor": 1.0}] for i in INDICADORES},

@@ -38,7 +38,7 @@ import pandas as pd
 
 RECOMENDACOES = ("aplicar", "manter", "retirar")
 
-# Mesma banda de indiferença do modelo real (ia/svr/modelo.py: 2%).
+# Mesma banda de indiferença do modelo real (IA_LIMIAR, padrão 2%).
 LIMIAR_PADRAO = 0.02
 
 

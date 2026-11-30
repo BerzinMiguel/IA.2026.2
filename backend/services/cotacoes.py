@@ -1,6 +1,6 @@
 """Busca cotações novas nas fontes e carrega no banco.
 
-É o mesmo caminho de `scripts/baixar_dados.py` + `scripts/importar_dados.py`,
+É o mesmo caminho de `ia/Tratamento_Dados.py` + `scripts/importar_dados.py`,
 exposto para o botão Atualizar do front poder puxar pregões novos em vez de
 só reprocessar o que já está no banco.
 
