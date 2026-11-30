@@ -1,0 +1,14 @@
+{
+    "data_origem": "2026-11-27",
+    "previsoes": [
+        {
+            "horizonte": 1,
+            "preco_previsto": 41.83616599888601
+        },
+        {
+            "horizonte": 2,
+            "preco_previsto": 41.922825839678715
+        }
+    ],
+    "aviso": "Demonstracao academica."
+}
