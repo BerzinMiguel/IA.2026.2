@@ -14,7 +14,8 @@ CAMINHO_BASE = Path(__file__).resolve().parent.parent / "dados" / "Base_Completa
 
 
 class Multistep:
-    def __init__(self,Dimensao=10, Horizonte = 2, TamanhoDoTreinamento= 80, TamanhoDaValidacao=10, TamanhoDoTeste= 10, IndiceColuna = 1, pasta_saida="resultados_multistep"):
+    def __init__(self,Dimensao=10, Horizonte = 2, TamanhoDoTreinamento= 0.80, TamanhoDaValidacao=0.10, TamanhoDoTeste= 0.10, IndiceColuna = 1, pasta_saida="resultados_multistep"):
+
         self.Base = selecionar_coluna(IndiceColuna, CAMINHO_BASE)
         self.Dimensao= Dimensao 
         self.Horizonte = Horizonte
@@ -57,14 +58,41 @@ class Multistep:
         X = X[inicio:fim]
         Y = Y[inicio:fim]
 
-        # Divisão cronológica
-        trainEnd = trainSize - self.Dimensao - self.Horizonte + 1
+       # Divisão cronológica da base original
+        N = len(dataset)
 
-        validEnd = trainSize + validSize - self.Dimensao - self.Horizonte + 1
+        trainSize = int(np.floor(self.TamanhoDoTreinamento * N))
+        validSize = int(np.floor(self.TamanhoDaValidacao * N))
+        testSize = N - trainSize - validSize  # Usa o restante para completar 100%
 
+        # Verifica se as proporções configuradas somam 100%
+        if not np.isclose(
+            self.TamanhoDoTreinamento +
+            self.TamanhoDaValidacao +
+            self.TamanhoDoTeste, 1.0
+        ):
+            raise ValueError("As proporções de treinamento, validação e teste devem somar 1.")
+
+        D = self.Dimensao
+        H = self.Horizonte
+
+        # Limites das amostras, considerando os valores futuros de Y
+        trainEnd = trainSize - D - H
+
+        validStart = trainSize - D - 1
+        validEnd = trainSize + validSize - D - H
+
+        testStart = trainSize + validSize - D - 1
+
+        # Separação dos conjuntos
         train = X[:trainEnd]
         trainTarget = Y[:trainEnd]
 
+        valid = X[validStart:validEnd]
+        validTarget = Y[validStart:validEnd]
+
+        test = X[testStart:]
+        testTarget = Y[testStart:]
         # Treinamento por mínimos quadrados
         train = np.column_stack((train, np.ones(len(train))))
 
@@ -81,19 +109,18 @@ class Multistep:
             horizonte=self.Horizonte
         )
 
-        # Separação da base de teste
-        test = X[validEnd:]
-        test = np.column_stack((test, np.ones(len(test))))
+       # Previsão na validação (para avaliação do modelo)
+        valid = np.column_stack((valid, np.ones(len(valid))))
+        previsoesValidacao = valid @ self.Modelo
 
-        # Previsão direta
+        # Previsão no conjunto de teste
+        test = np.column_stack((test, np.ones(len(test))))
         previsoes = test @ self.Modelo
 
         # Retorno à escala original
         previsoes = previsoes * (maxData - minData) + minData
 
-        # Retorna as previsões
         return previsoes
-        
         
 
 
