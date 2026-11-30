@@ -54,13 +54,17 @@ def validar_saida(saida: dict) -> dict:
             raise ContratoInvalido(f"campo obrigatório ausente: {chave}")
     if saida["recomendacao"] not in RECOMENDACOES:
         raise ContratoInvalido(f"recomendacao inválida: {saida['recomendacao']}")
-    for ind in ("dolar", "bolsa", "volatilidade"):
-        pts = saida["previsoes"].get(ind)
+    # Antes eram os tres indicadores (dolar, bolsa, volatilidade); com os
+    # modelos independentes, previsoes traz uma serie por modelo que preve o
+    # fechamento. O validador aceita qualquer conjunto nao vazio de series.
+    if not isinstance(saida["previsoes"], dict) or not saida["previsoes"]:
+        raise ContratoInvalido("previsoes deve ser um dict nao vazio")
+    for nome, pts in saida["previsoes"].items():
         if not pts:
-            raise ContratoInvalido(f"previsoes.{ind} vazio ou ausente")
+            raise ContratoInvalido(f"previsoes.{nome} vazio")
         for p in pts:
             if not p.get("data") or "valor" not in p:
-                raise ContratoInvalido(f"previsoes.{ind}: cada ponto precisa de data e valor")
+                raise ContratoInvalido(f"previsoes.{nome}: cada ponto precisa de data e valor")
             float(p["valor"])
     pf = saida["previsao_final"]
     if not pf.get("data") or "valor" not in pf:

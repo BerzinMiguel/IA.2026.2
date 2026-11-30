@@ -1,6 +1,6 @@
 """Baixa e trata as séries reais, gerando as planilhas de dados/.
 
-Usa os importadores de `ia/tratamento.py`: dólar pela API de séries do Banco
+Usa os importadores de `ia/Tratamento_Dados.py`: dólar pela API de séries do Banco
 Central (PTAX de venda) e a ação pelo endpoint de cotações diárias do Yahoo.
 Gera também a planilha de volatilidade a partir dos fechamentos da ação.
 
@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import pandas as pd  # noqa: E402
 
 from backend.config import Config  # noqa: E402
-from ia.tratamento import (ImportadorAcaoB3, ImportadorBancoCentral,  # noqa: E402
+from ia.Tratamento_Dados import (ImportadorAcaoB3, ImportadorBancoCentral,  # noqa: E402
                            TratadorDados, gerar_planilha_volatilidade_diaria)
 
 

@@ -24,6 +24,10 @@ RAIZ = Path(__file__).resolve().parent.parent
 BASE_COMPLETA = RAIZ / "dados" / "Base_Completa.xlsx"
 COLUNA_ATIVO = "Ativo"
 
+class SemSobreposicao(ValueError):
+    """As janelas de teste dos dois modelos nao se cruzam."""
+
+
 MULTISTEP = "multistep"
 SVR = "svr"
 PERSISTENCIA = "persistencia"
@@ -125,7 +129,14 @@ def alinhar(multistep: pd.DataFrame, svr: pd.DataFrame) -> pd.DataFrame:
         svr, on=["origem", "data_alvo", "horizonte"], suffixes=("", "_svr")
     )
     if juntos.empty:
-        raise ValueError("Multistep e SVR não têm datas em comum.")
+        # Acontece ao cortar a base: o teste do Multistep é proporcional
+        # (80/10/10) e desloca, enquanto o CSV do SVR cobre uma janela fixa.
+        raise SemSobreposicao(
+            "Multistep e SVR não têm datas em comum. O teste do Multistep vai de "
+            f"{multistep['origem'].min().date()} a {multistep['origem'].max().date()} "
+            f"e o do SVR de {svr['origem'].min().date()} a {svr['origem'].max().date()}; "
+            "regere previsoes_svr.csv para a mesma base."
+        )
     divergencia = (juntos["real"] - juntos["real_svr"]).abs().max()
     if divergencia > 1e-6:
         raise ValueError(

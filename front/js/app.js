@@ -60,31 +60,48 @@ function exibirRecomendacao(previsao) {
   document.getElementById("data-atualizacao").textContent = formatarData(previsao.data_atualizacao);
 }
 
-function exibirIndicador(nome, dados) {
+/* Multistep e SVR sao independentes e preveem o mesmo alvo: o card mostra a
+   previsao de cada um contra o fechamento real, e marca quem decide. */
+function exibirModelo(nome, valor, real, decisor) {
   const card = document.getElementById(`indicador-${nome}`);
-  const formatar = nome === "volatilidade" ? v => formatarNumero(v, 2) + " %" : v => formatarMoeda(v);
-  const variacao = calcularVariacao(dados.atual, dados.previsto);
+  if (!card) return;
+  const variacao = calcularVariacao(real, valor);
 
-  card.querySelector(".valor-atual").textContent = formatar(dados.atual);
-  card.querySelector(".valor-previsto").textContent = formatar(dados.previsto);
+  card.querySelector(".valor-atual").textContent = formatarMoeda(real);
+  card.querySelector(".valor-previsto").textContent =
+    valor == null ? "--" : formatarMoeda(valor);
+
+  card.classList.toggle("decisor", nome === decisor);
 
   const selo = card.querySelector(".variacao");
-  selo.textContent = formatarPercentual(variacao);
+  selo.textContent = valor == null ? "--" : formatarPercentual(variacao);
   selo.classList.remove("positiva", "negativa");
-  if (variacao > 0) selo.classList.add("positiva");
-  if (variacao < 0) selo.classList.add("negativa");
+  if (valor != null && variacao > 0) selo.classList.add("positiva");
+  if (valor != null && variacao < 0) selo.classList.add("negativa");
 }
 
-function exibirIndicadores(indicadores) {
-  exibirIndicador("dolar", indicadores.dolar);
-  exibirIndicador("bolsa", indicadores.bolsa);
-  exibirIndicador("volatilidade", indicadores.volatilidade);
+function exibirModelos(modelos) {
+  const real = modelos.real;
+  document.getElementById("fechamento-real").textContent = formatarMoeda(real);
+  exibirModelo("multistep", modelos.multistep, real, modelos.decisor);
+  exibirModelo("svr", modelos.svr, real, modelos.decisor);
+
+  // Sem isso a tela diria apenas "SVR venceu", escondendo que o vencedor
+  // ainda pode errar mais que repetir o preco de hoje.
+  const nota = document.getElementById("nota-comparacao");
+  if (modelos.bate_persistencia === false) {
+    nota.textContent = "Nenhum dos dois modelos supera a persistencia "
+      + "(repetir o preco de hoje) no conjunto de teste.";
+    nota.classList.remove("oculto");
+  } else {
+    nota.classList.add("oculto");
+  }
 }
 
 async function carregarDashboard() {
   const previsao = await buscarPrevisaoAtual();
   exibirRecomendacao(previsao);
-  exibirIndicadores(previsao.indicadores);
+  exibirModelos(previsao.modelos);
 
   const historico = await buscarHistorico("bolsa", 30);
   desenharGraficoLinha("grafico-resumo", [

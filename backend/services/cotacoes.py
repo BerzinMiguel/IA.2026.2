@@ -18,7 +18,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from ia.tratamento import (ImportadorAcaoB3, ImportadorBancoCentral,
+from ia.Tratamento_Dados import (ImportadorAcaoB3, ImportadorBancoCentral,
                            TratadorDados, gerar_planilha_volatilidade_diaria)
 
 from ..config import Config

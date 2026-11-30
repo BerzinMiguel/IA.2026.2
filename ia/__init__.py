@@ -1,6 +1,6 @@
 """Camada de inteligência do projeto.
 
-- `ia.tratamento`  coleta e tratamento das séries (Ryan)
+- `ia.Tratamento_Dados`  coleta e tratamento das séries (Ryan)
 - `ia.bases`       divisão temporal e normalização Min-Max (Ryan)
 - `ia.multistep`   previsão multistep por mínimos quadrados (Ryan)
 - `ia.svr`         SVR, regra de decisão e pipeline integrado (Lays)

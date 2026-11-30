@@ -2,7 +2,7 @@
 
 Definição de volatilidade
 -------------------------
-É a mesma do tratamento de dados (`ia/tratamento.py`, função
+É a mesma do tratamento de dados (`ia/Tratamento_Dados.py`, função
 `gerar_planilha_volatilidade_diaria`): o módulo do retorno logarítmico diário
 em pontos percentuais, `|ln(P_t / P_{t-1})| * 100`, associado à data `t`.
 O SVR foi treinado com essa série. Usar outra definição aqui (por exemplo,

@@ -44,10 +44,10 @@ def test_previsao_atual(client):
     assert r["recomendacao"] in ("APLICAR", "MANTER", "RETIRAR")
     assert r["data_atualizacao"] == "2026-11-13"
     assert r["data_alvo"] > r["data_atualizacao"]
-    assert set(r["indicadores"]) == set(INDICADORES)
-    for ind in INDICADORES:
-        assert r["indicadores"][ind]["atual"] is not None
-        assert r["indicadores"][ind]["previsto"] is not None
+    # A tela compara os dois modelos independentes, nao os tres indicadores.
+    modelos = r["modelos"]
+    assert {"real", "multistep", "svr", "decisor", "sinal"} <= set(modelos)
+    assert modelos["real"] is not None
     assert r["fechamento_previsto"] is not None
     assert r["variacao_prevista_pct"] is not None
     assert 0 <= r["confianca"] <= 1
@@ -149,7 +149,7 @@ def test_contrato_rejeita_saida_ruim():
 
 
 def test_volatilidade_igual_ao_tratamento_de_dados():
-    """Mesma definição de ia/tratamento.py: |ln(Pt/Pt-1)| * 100."""
+    """Mesma definição de ia/Tratamento_Dados.py: |ln(Pt/Pt-1)| * 100."""
     precos = pd.Series([10.0, 10.5, 10.2], index=pd.bdate_range("2025-01-01", periods=3))
     vol = volatilidade_diaria(precos)
     assert len(vol) == 2
